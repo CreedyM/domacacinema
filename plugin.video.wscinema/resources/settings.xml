@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<settings>
+    <category label="Účet Webshare">
+        <setting id="username" type="text" label="Používateľské meno alebo e-mail" default=""/>
+        <setting id="password" type="text" option="hidden" label="Heslo" default=""/>
+        <setting id="wst" type="text" visible="false" default=""/>
+        <setting id="wst_user" type="text" visible="false" default=""/>
+        <setting id="device_uuid" type="text" visible="false" default=""/>
+    </category>
+    <category label="Katalóg (TMDB)">
+        <setting id="tmdb_key" type="text" label="TMDB API kľúč" default=""/>
+        <setting id="tmdb_lang" type="enum" label="Jazyk názvov a popisov" values="Slovenčina (chýbajúce popisy po česky)|Čeština" default="0"/>
+        <setting id="autoplay" type="bool" label="Po kliknutí na film/diel rovno prehrať najlepšiu verziu" default="false"/>
+        <setting id="prefer_czsk" type="bool" label="Uprednostniť CZ/SK verzie pred kvalitou" default="true"/>
+        <setting type="action" label="Vymazať cache katalógu" action="RunPlugin(plugin://plugin.video.wscinema/?action=clear_cache)" option="close"/>
+    </category>
+    <category label="Prehrávanie">
+        <setting id="back_stops" type="bool" label="Tlačidlo Späť počas videa video zastaví" default="true"/>
+        <setting id="next_episode" type="bool" label="Na konci dielu ponúknuť ďalší diel (odpočet 10 s)" default="true"/>
+        <setting id="still_there" type="enum" label="Opýtať sa „Si tu ešte?“" values="Nikdy|Po 2 dieloch za sebou|Po 3 dieloch za sebou|Po 4 dieloch za sebou|Po 5 dieloch za sebou" default="2"/>
+        <setting id="audio_pref" type="enum" label="Automaticky zapnúť zvuk" values="Čeština, potom slovenčina|Slovenčina, potom čeština|Nechať podľa súboru" default="0"/>
+        <setting id="subs_auto" type="bool" label="Bez CZ/SK zvuku zapnúť CZ/SK titulky (s dabingom titulky vypnúť)" default="true"/>
+        <setting id="max_mbps" type="enum" label="Maximálny dátový tok verzií" values="Automaticky (podľa testu rýchlosti)|Bez limitu|10 Mbit/s|20 Mbit/s|40 Mbit/s|80 Mbit/s" default="0"/>
+        <setting id="speed_mbps" type="text" label="Nameraná rýchlosť (Mbit/s)" default="" enable="false"/>
+        <setting type="action" label="Spustiť test rýchlosti" action="RunPlugin(plugin://plugin.video.wscinema/?action=speed_test)" option="close"/>
+        <setting type="action" label="Optimalizovať vyrovnávaciu pamäť (proti sekaniu)" action="RunPlugin(plugin://plugin.video.wscinema/?action=cache_optimize)" option="close"/>
+    </category>
+    <category label="Sťahovanie">
+        <setting id="download_dir" type="folder" label="Priečinok na sťahovanie (prázdne = Videá\Kodi)" default="" option="writeable"/>
+    </category>
+    <category label="Vyhľadávanie">
+        <setting id="sort" type="enum" label="Zoradenie výsledkov (hľadanie súborov)" values="Podľa relevancie (lepšia kvalita hore)|Najnovšie|Najlepšie hodnotené|Najväčšie|Najmenšie" default="0"/>
+        <setting id="limit" type="enum" label="Počet výsledkov na stranu" values="25|50|100" default="1"/>
+        <setting id="min_quality" type="enum" label="Minimálna kvalita" values="Všetko|720p a viac|1080p a viac|Len 4K" default="0"/>
+        <setting id="only_czsk" type="bool" label="Zobraziť len CZ/SK (dabing alebo titulky)" default="false"/>
+        <setting id="series_pages" type="enum" label="Koľko strán výsledkov Webshare prehľadať pri hľadaní" values="1 (100 súborov)|2 (200 súborov)|3 (300 súborov)|5 (500 súborov)" default="2"/>
+    </category>
+</settings>

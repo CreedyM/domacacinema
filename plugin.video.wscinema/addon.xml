@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="plugin.video.wscinema" name="Domáca Cinema" version="1.9.2" provider-name="Domáca Cinema">
+    <requires>
+        <import addon="xbmc.python" version="3.0.0"/>
+    </requires>
+    <extension point="xbmc.python.pluginsource" library="main.py">
+        <provides>video</provides>
+    </extension>
+    <extension point="xbmc.service" library="service.py" start="login"/>
+    <extension point="xbmc.addon.metadata">
+        <summary lang="sk_SK">Vyhľadávanie filmov a seriálov na Webshare.cz</summary>
+        <summary lang="en_GB">Search movies and TV shows on Webshare.cz</summary>
+        <description lang="sk_SK">Vyhľadáva videá na Webshare.cz cez oficiálne API, rozpozná kvalitu (SD/720p/1080p/4K), jazyk (CZ/SK/titulky) a diely seriálov (S01E01). Na prehrávanie je potrebný účet Webshare (pre plnú rýchlosť VIP).</description>
+        <description lang="en_GB">Searches videos on Webshare.cz via the official API. A Webshare account is required for playback.</description>
+        <disclaimer lang="sk_SK">Addon je len klient k tvojmu účtu Webshare. Púšťaj iba obsah, na ktorý máš práva.</disclaimer>
+        <platform>all</platform>
+        <license>GPL-3.0-or-later</license>
+        <news>1.9.2 – inštalácia a aktualizácie z repozitára Domáca Cinema (GitHub); TMDB kľúč sa zadáva v nastaveniach.
+1.9.1 – automatický CZ/SK zvuk alebo titulky, „Si tu ešte?“ po N dieloch za sebou, časovač vypnutia.
+1.9.0 – TV kanál A&amp;E; České relácie (dabing) – hľadanie podľa českého názvu, vlastný zoznam; diely aj bez SxxExx (díl 5, E07).
+1.8.3 – seriály: položka Na Webshare (všetky nájdené diely), počty pri sériách, značka WS pri dieloch; presnejšie párovanie názvov s dvojbodkou; znaky čitateľné na TV.
+1.8.2 – oprava pádu na Androide (TV, box): dátum VIP sa číta bez strptime.
+1.8.1 – oprava pádu na Kodi 19 (TV, box): popisy sa zapisujú starším spôsobom; chyby sa zobrazia priamo s popisom.
+1.8.0 – TV kanály: Crime + Investigation, Investigation Discovery, Discovery, National Geographic, History, Animal Planet; overenie dostupnosti seriálov na Webshare.
+1.7.6 – nová ikona a pozadie s názvom Domáca Cinema.
+1.7.5 – v hlavnom menu počet dní Webshare VIP (farebne), upozornenie, keď VIP končí (7 dní a menej).
+1.7.4 – nový názov Domáca Cinema; po zastavení videa sa už neobnovuje zoznam verzií (na Mi Boxe zostávala prázdna obrazovka), verzie v cache na 1 hodinu.
+1.7.3 – presnejšie párovanie: názov titulu sa hľadá len pred SxxExx/rokom (Stick ≠ MobLand „Stick or Twist“).
+1.7.0 – Pokračovať v pozeraní, značky videné ✓ a ▶ %, ďalší diel s odpočtom, preskočenie nedostupných súborov.
+1.6.0 – Späť zastaví video, test rýchlosti, odhad dátového toku a limit, optimalizácia vyrovnávacej pamäte.
+1.5.0 – Americké služby: Peacock, Paramount+, Hulu, Starz, AMC+, MGM+, BritBox, Crunchyroll, Shudder, Discovery+, Tubi, Pluto TV, Roku.
+1.4.1 – hľadanie v rámci jednej služby (Netflix, Apple TV+…).
+1.4.0 – sťahovanie (Seriály/Názov/Séria XX, Filmy/Názov (rok)), služby rozdelené na Seriály a Filmy s možnosťou Všetky A–Z.
+1.3.1 – diely seriálov sa hľadajú priamo (S01E02), aj podľa českého a anglického názvu.
+1.3.0 – nové menu Podľa služby (Netflix, Apple TV+, Disney+, HBO Max, Prime Video, SkyShowtime, Oneplay, Prima+).
+1.2.1 – opravené Práve pridané: najnovšie nahratia zoskupené podľa titulov (filmy, nové diely seriálov) s plagátmi.
+1.2.0 – hľadanie zoskupené podľa titulov s plagátmi, skryté trailery, CAM dole, zlúčené duplikáty, poradie podľa jazyka, kvality a popularity.
+1.1.0 – nové úvodné menu: Filmy a Seriály z TMDB (trendy, rebríčky, žánre, roky, A–Z, hľadanie), práve pridané na Webshare, automatické prehratie najlepšej verzie.
+1.0.2 – hľadanie aj bez diakritiky (Pelíšky = Pelisky).
+1.0.1 – oprava: Hľadať film/seriál po potvrdení nič neurobilo.
+1.0.0 – prvá verzia: hľadanie filmov a seriálov, filtre kvality a jazyka, história, info o účte.</news>
+        <assets>
+            <icon>resources/icon_dc.png</icon>
+            <fanart>resources/fanart_dc.jpg</fanart>
+        </assets>
+    </extension>
+</addon>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="repository.domacacinema" name="Domáca Cinema – repozitár" version="1.0.0" provider-name="Domáca Cinema">
+    <extension point="xbmc.addon.repository" name="Domáca Cinema – repozitár">
+        <dir>
+            <info compressed="false">https://raw.githubusercontent.com/CreedyM/domacacinema/main/repo/addons.xml</info>
+            <checksum>https://raw.githubusercontent.com/CreedyM/domacacinema/main/repo/addons.xml.md5</checksum>
+            <datadir zip="true">https://raw.githubusercontent.com/CreedyM/domacacinema/main/repo/zips/</datadir>
+        </dir>
+    </extension>
+    <extension point="xbmc.addon.metadata">
+        <summary lang="sk_SK">Repozitár pre Domácu Cinemu – automatické aktualizácie</summary>
+        <description lang="sk_SK">Po inštalácii si Kodi sám sťahuje nové verzie doplnku Domáca Cinema.</description>
+        <platform>all</platform>
+        <assets>
+            <icon>icon.png</icon>
+        </assets>
+    </extension>
+</addon>

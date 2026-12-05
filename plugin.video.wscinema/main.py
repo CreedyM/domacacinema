@@ -1,0 +1,2663 @@
+# -*- coding: utf-8 -*-
+"""Domáca Cinema – katalóg filmov a seriálov (TMDB) s prehrávaním z Webshare.cz."""
+import datetime
+import re
+import urllib.request
+import json
+import os
+import sys
+import time
+import uuid
+from urllib.error import URLError
+from urllib.parse import parse_qsl, urlencode
+
+import xbmc
+import xbmcaddon
+import xbmcgui
+import xbmcplugin
+import xbmcvfs
+
+from resources.lib import parser
+from resources.lib import tmdb as tmdb_api
+from resources.lib.tmdb import TMDBError
+from resources.lib.webshare import Webshare, WebshareError
+from resources.lib.watch import WatchStore, BadFiles, key_for, fmt_time
+
+ADDON = xbmcaddon.Addon()
+NAME = ADDON.getAddonInfo('name')
+BASE = sys.argv[0]
+HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 else -1
+PARAMS = dict(parse_qsl(sys.argv[2][1:])) if len(sys.argv) > 2 else {}
+PROFILE = xbmcvfs.translatePath(ADDON.getAddonInfo('profile'))
+ADDON_PATH = xbmcvfs.translatePath(ADDON.getAddonInfo('path'))
+FANART = os.path.join(ADDON_PATH, 'resources', 'fanart_dc.jpg')
+
+SORTS = ['', 'recent', 'rating', 'largest', 'smallest']
+LIMITS = [25, 50, 100]
+MIN_QUALITY = [0, 720, 1080, 2160]
+SERIES_PAGES = [1, 2, 3, 5]
+TMDB_LANGS = ['sk-SK', 'cs-CZ']
+HISTORY_MAX = 30
+CACHE_TTL = 3600
+ARTICLES = set(['the', 'a', 'an'])
+WATCH = WatchStore(PROFILE)
+BAD = BadFiles(PROFILE)
+
+
+# ===================================================================== pomocné
+def plural(n, one, few, many):
+    return one if n == 1 else few if 2 <= n <= 4 else many
+
+
+def url(**kwargs):
+    return BASE + '?' + urlencode(kwargs)
+
+
+def setting(key):
+    return ADDON.getSetting(key)
+
+
+def setting_bool(key):
+    return setting(key) == 'true'
+
+
+def setting_index(key, options):
+    try:
+        return options[int(setting(key) or 0)]
+    except (ValueError, IndexError):
+        return options[0]
+
+
+def notify(message, error=False):
+    xbmcgui.Dialog().notification(
+        NAME, message,
+        xbmcgui.NOTIFICATION_ERROR if error else xbmcgui.NOTIFICATION_INFO, 4000)
+
+
+def log(message):
+    xbmc.log('[%s] %s' % (NAME, message), xbmc.LOGINFO)
+
+
+def profile_file(name):
+    if not xbmcvfs.exists(PROFILE):
+        xbmcvfs.mkdirs(PROFILE)
+    return os.path.join(PROFILE, name)
+
+
+def load_json(name, default):
+    try:
+        with open(profile_file(name), 'r', encoding='utf-8') as fh:
+            return json.load(fh)
+    except (IOError, OSError, ValueError):
+        return default
+
+
+def save_json(name, data):
+    try:
+        with open(profile_file(name), 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    except (IOError, OSError) as exc:
+        log('Nepodarilo sa uložiť %s: %s' % (name, exc))
+
+
+def end_dir(succeeded=True, cache=False):
+    xbmcplugin.endOfDirectory(HANDLE, succeeded=succeeded, cacheToDisc=cache)
+
+
+# ===================================================================== klienti
+def get_client():
+    user = setting('username').strip()
+    device_uuid = setting('device_uuid')
+    if not device_uuid:
+        device_uuid = str(uuid.uuid4())
+        ADDON.setSetting('device_uuid', device_uuid)
+    token = setting('wst') if setting('wst_user') == user else ''
+
+    def on_token(new_token):
+        ADDON.setSetting('wst', new_token)
+        ADDON.setSetting('wst_user', user)
+
+    return Webshare(user, setting('password'), token, device_uuid, on_token, logger=log)
+
+
+def get_tmdb():
+    key = setting('tmdb_key').strip()
+    if not key:
+        return None
+    profile_file('')
+    return tmdb_api.TMDB(key, setting_index('tmdb_lang', TMDB_LANGS),
+                         os.path.join(PROFILE, 'cache'))
+
+
+def need_tmdb():
+    t = get_tmdb()
+    if t is None:
+        add_action('[COLOR yellow]Najprv zadaj TMDB API kľúč v nastaveniach[/COLOR]',
+                   {'action': 'settings'}, 'DefaultAddonService.png')
+        end_dir()
+    return t
+
+
+# ===================================================================== položky
+def add_dir(label, params, icon='DefaultFolder.png', context=None, art=None, info=None):
+    li = xbmcgui.ListItem(label=label)
+    a = {'icon': icon, 'thumb': icon, 'fanart': FANART}
+    a.update(art or {})
+    li.setArt(a)
+    if info:
+        set_info(li, info)
+    if context:
+        li.addContextMenuItems(context)
+    xbmcplugin.addDirectoryItem(HANDLE, url(**params), li, isFolder=True)
+
+
+def add_action(label, params, icon='DefaultFolder.png'):
+    """Položka, ktorá len vykoná akciu (klávesnica, dialóg) – Kodi ju spustí ako RunPlugin."""
+    li = xbmcgui.ListItem(label=label)
+    li.setArt({'icon': icon, 'thumb': icon, 'fanart': FANART})
+    li.setProperty('IsPlayable', 'false')
+    xbmcplugin.addDirectoryItem(HANDLE, url(**params), li, isFolder=False)
+
+
+def add_playable(label, params, art=None, info=None, context=None):
+    li = xbmcgui.ListItem(label=label)
+    li.setArt(art or {})
+    li.setProperty('IsPlayable', 'true')
+    if info:
+        set_info(li, info)
+    if context:
+        li.addContextMenuItems(context)
+    xbmcplugin.addDirectoryItem(HANDLE, url(**params), li, isFolder=False)
+
+
+def set_info(li, info):
+    """info: dict s kľúčmi v štýle setInfo. Kodi 20+ má InfoTagVideo, Kodi 19 len setInfo."""
+    tag = li.getVideoInfoTag() if hasattr(li, 'getVideoInfoTag') else None
+    # Kodi 19 má getVideoInfoTag len na čítanie (bez setTitle…) – vtedy starý setInfo
+    if tag is not None and hasattr(tag, 'setTitle'):
+        setters = {
+            'title': tag.setTitle, 'originaltitle': tag.setOriginalTitle, 'plot': tag.setPlot,
+            'year': tag.setYear, 'mediatype': tag.setMediaType, 'premiered': tag.setPremiered,
+            'tvshowtitle': tag.setTvShowTitle, 'season': tag.setSeason, 'episode': tag.setEpisode,
+            'playcount': tag.setPlaycount,
+        }
+        for key, value in info.items():
+            if value in (None, '', 0) and key not in ('season', 'episode'):
+                continue
+            if key in setters:
+                setters[key](value)
+            elif key == 'genre':
+                tag.setGenres(value if isinstance(value, list) else [value])
+            elif key == 'rating':
+                tag.setRating(float(value), int(info.get('votes') or 0))
+    else:
+        clean = dict((k, v) for k, v in info.items()
+                     if v not in (None, '', 0, []) or k in ('season', 'episode'))
+        if 'size' in clean:
+            clean['size'] = int(clean['size'])
+        if 'votes' in clean:
+            clean['votes'] = str(clean['votes'])
+        if 'rating' in clean:
+            clean['rating'] = float(clean['rating'])
+        li.setInfo('video', clean)
+
+
+# ===================================================================== Webshare
+def search_merged(client, q, sort='', limit=100, offset=0):
+    """Webshare nehľadá s diakritikou – pri 'Pelíšky' hľadáme aj 'Pelisky' a spojíme výsledky."""
+    variants = [q]
+    plain = parser.strip_accents(q)
+    if plain != q:
+        variants.insert(0, plain)
+    total, merged, seen = 0, [], set()
+    for variant in variants:
+        t, files = client.search(variant, sort=sort, limit=limit, offset=offset)
+        total = max(total, t)
+        for f in files:
+            if f.get('ident') not in seen:
+                seen.add(f.get('ident'))
+                merged.append(f)
+    return total, merged
+
+
+def prepare(files):
+    """Doplní meta údaje, vyradí trailery, zlúči duplicitné nahratia a uplatní filtre."""
+    min_q = setting_index('min_quality', MIN_QUALITY)
+    only_czsk = setting_bool('only_czsk')
+    groups = {}
+    order = []
+    for f in files:
+        if f.get('password') == '1':
+            continue
+        meta = parser.analyze(f.get('name', ''))
+        if meta['trailer']:
+            continue
+        if min_q and meta['quality'] < min_q:
+            continue
+        if only_czsk and not meta['langs']:
+            continue
+        f = dict(f, meta=meta)
+        f['votes'] = int(f.get('positive_votes') or 0) - int(f.get('negative_votes') or 0)
+        key = (parser.normalize(f.get('name', '')), f.get('size'))
+        if key in groups:
+            kept = groups[key]
+            kept['copies'] += 1
+            if f['votes'] > kept['votes']:
+                f['copies'] = kept['copies']
+                groups[key] = f
+                order[order.index(kept)] = f
+        else:
+            f['copies'] = 1
+            groups[key] = f
+            order.append(f)
+    return order
+
+
+def popularity(f):
+    """Webshare nezverejňuje počet spustení – náhradou sú hlasy a počet nahratí."""
+    return f.get('votes', 0) + 3 * (f.get('copies', 1) - 1)
+
+
+MAX_MBPS = ['auto', 0, 10, 20, 40, 80]
+
+
+def bitrate_limit():
+    """Limit dátového toku v Mbit/s (0 = bez limitu). Automaticky = 75 % nameranej rýchlosti."""
+    choice = setting_index('max_mbps', MAX_MBPS)
+    if choice == 'auto':
+        try:
+            measured = float(setting('speed_mbps') or 0)
+        except ValueError:
+            measured = 0
+        return measured * 0.75 if measured else 0
+    return choice
+
+
+def annotate_bitrate(files, runtime_min):
+    if not runtime_min:
+        return files
+    for f in files:
+        try:
+            f['mbps'] = int(f.get('size') or 0) * 8.0 / (runtime_min * 60) / 1e6
+        except (TypeError, ValueError):
+            pass
+    return files
+
+
+def fits(f, limit):
+    return not limit or not f.get('mbps') or f['mbps'] <= limit
+
+
+def sort_versions(files):
+    prefer = setting('prefer_czsk') != 'false'
+    limit = bitrate_limit()
+
+    def key(f):
+        m = f['meta']
+        return (not BAD.is_bad(f['ident']), fits(f, limit), bool(m['langs']) if prefer else 0,
+                parser.quality_rank(m),
+                popularity(f), int(f.get('size') or 0))
+    return sorted(files, key=key, reverse=True)
+
+
+def file_plot(f):
+    meta = f['meta']
+    return '\n'.join([
+        f.get('name', ''), '',
+        'Kvalita: %s%s%s%s' % ('CAM (nahraté v kine)' if meta['cam'] else parser.quality_label(meta['quality']),
+                               ' HC (napálené titulky)' if meta['hc'] else '',
+                             ' HDR' if meta['hdr'] else '', ' HEVC' if meta['hevc'] else ''),
+        'Jazyk: %s' % (parser.lang_label(meta) or 'neuvedený'),
+        'Veľkosť: %s' % parser.human_size(f.get('size')),
+        'Hodnotenie: +%s / -%s' % (f.get('positive_votes') or 0, f.get('negative_votes') or 0),
+        'Nahraté: %d×' % f.get('copies', 1),
+    ])
+
+
+def add_file(f, art=None, dl=None, alt=()):
+    meta = f['meta']
+    dl = dict(dl or {'k': 'raw'})
+    dl_params = dict(dl, action='download', ident=f['ident'], fn=f.get('name', ''))
+    context = [('Stiahnuť', 'RunPlugin(%s)' % url(**dl_params))]
+    img = f.get('img') or ''
+    a = {'thumb': img or 'DefaultVideo.png', 'icon': img or 'DefaultVideo.png', 'fanart': FANART}
+    a.update(art or {})
+    label = parser.build_label(f.get('name', ''), meta, f.get('size'),
+                               f.get('votes', 0), f.get('copies', 1))
+    if f.get('mbps'):
+        over = not fits(f, bitrate_limit())
+        rate = '≈ %d Mbit/s' % round(f['mbps'])
+        label = label.replace('   [COLOR grey]', ' · %s   [COLOR grey]' % (
+            '[COLOR red]%s – môže sekať[/COLOR]' % rate if over else rate), 1)
+    if BAD.is_bad(f['ident']):
+        label = '[COLOR grey][dočasne nedostupné][/COLOR] ' + label
+    play = dict(dl, action='play', ident=f['ident'], alt=','.join(alt), fn=f.get('name', ''))
+    play.setdefault('poster', a.get('poster', ''))
+    add_playable(label, play, a,
+                 {'title': f.get('name', ''), 'plot': file_plot(f), 'size': f.get('size'),
+                  'year': meta['year'], 'mediatype': 'video'}, context)
+
+
+def add_files(files, art=None, dl=None):
+    """Pridá verzie; každá nesie 3 ďalšie ako zálohu, keby bola dočasne nedostupná."""
+    idents = [f['ident'] for f in files]
+    for i, f in enumerate(files):
+        add_file(f, art, dl, [x for x in idents[i + 1:i + 4]])
+
+
+def series_files(q, cache_only=False):
+    """Všetky súbory k názvu seriálu (viac strán), uložené v cache na hodinu."""
+    cache = load_json('series_cache.json', {})
+    entry = cache.get(q)
+    if entry and time.time() - entry.get('time', 0) < CACHE_TTL:
+        return entry['files']
+    if cache_only:
+        return []
+    client = get_client()
+    pages = setting_index('series_pages', SERIES_PAGES)
+    limit = 100
+    collected = []
+    progress = xbmcgui.DialogProgress()
+    progress.create(NAME, 'Hľadám na Webshare: %s' % q)
+    try:
+        for page in range(pages):
+            progress.update(int(100 * page / pages), 'Strana %d z %d' % (page + 1, pages))
+            total, files = search_merged(client, q, sort='', limit=limit, offset=page * limit)
+            collected.extend(files)
+            if (page + 1) * limit >= total or progress.iscanceled():
+                break
+    finally:
+        progress.close()
+    keep = ('ident', 'name', 'size', 'img', 'password', 'positive_votes', 'negative_votes')
+    collected = [dict((k, f.get(k, '')) for k in keep) for f in collected]
+    cache = dict((k, v) for k, v in cache.items() if time.time() - v.get('time', 0) < CACHE_TTL)
+    cache[q] = {'time': time.time(), 'files': collected}
+    save_json('series_cache.json', cache)
+    return collected
+
+
+UNAVAILABLE_HINTS = ('unavailable', 'not found', 'removed', 'nedostup')
+
+
+def resolve_link(client, idents):
+    """Skúša verzie po poradí; dočasne nedostupné preskočí a zapamätá si ich."""
+    last = None
+    for i, ident in enumerate(idents):
+        try:
+            return ident, client.file_link(ident)
+        except WebshareError as exc:
+            last = exc
+            msg = str(exc).lower()
+            if not (any(h in msg for h in UNAVAILABLE_HINTS) or 'FILE_LINK' in (exc.code or '')):
+                raise
+            BAD.add(ident)
+            log('Súbor %s nedostupný (%s), skúšam ďalšiu verziu' % (ident, exc))
+            if i + 1 < len(idents):
+                notify('Verzia je nedostupná, skúšam ďalšiu…')
+    raise last or WebshareError('Žiadna verzia nie je dostupná', 'NONE')
+
+
+def ask_resume(key):
+    """None = zrušené, inak počet sekúnd, od ktorých pustiť."""
+    e = WATCH.get(key)
+    state, pct = WATCH.state(e)
+    if state != 'progress':
+        return 0
+    choice = xbmcgui.Dialog().contextmenu(['Pokračovať od %s  (%d %%)' % (fmt_time(e['pos']), pct),
+                                          'Prehrať od začiatku'])
+    if choice < 0:
+        return None
+    return float(e['pos']) if choice == 0 else 0
+
+
+def start_playback(idents, p, title=''):
+    client = get_client()
+    if not client.has_credentials():
+        notify('Na prehrávanie zadaj meno a heslo k Webshare', True)
+        xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+        ADDON.openSettings()
+        return
+    key = key_for(p, idents[0])
+    seek = ask_resume(key)
+    if seek is None:
+        xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+        return
+    try:
+        ident, link = resolve_link(client, idents)
+    except WebshareError:
+        # všetky zadané verzie padli – ak poznáme titul, skúsime ostatné verzie z Webshare
+        if p.get('k') in ('movie', 'tv') and p.get('id') and not p.get('_retry'):
+            versions = (movie_versions(p.get('t', ''), p.get('o', ''), int(p.get('y') or 0), p.get('id'))
+                        if p.get('k') == 'movie' else
+                        episode_versions(p.get('t', ''), p.get('o', ''), int(p['s']), int(p['e']), p.get('id')))
+            rest = [f['ident'] for f in versions if f['ident'] not in idents][:5]
+            if rest:
+                ident, link = resolve_link(client, rest)
+            else:
+                raise
+        else:
+            raise
+    if key.startswith('f:'):
+        key = 'f:%s' % ident
+    info = dict((k, p.get(k, '')) for k in ('k', 'id', 't', 'o', 's', 'e', 'en', 'y', 'rt', 'poster', 'auto'))
+    info.update({'key': key, 'ident': ident, 'seek': seek, 'title': title or p.get('fn') or p.get('t', '')})
+    xbmcgui.Window(10000).setProperty('wscinema.playing', json.dumps(info))
+    li = xbmcgui.ListItem(path=link)
+    set_info(li, {'title': info['title'], 'mediatype': 'episode' if p.get('k') == 'tv' else 'movie'})
+    xbmcplugin.setResolvedUrl(HANDLE, True, li)
+
+
+def resolve(ident):
+    p = dict(PARAMS)
+    idents = [ident] + [x for x in (p.get('alt') or '').split(',') if x and x != ident]
+    start_playback(idents, p)
+
+
+# ---------------------------------------------------------------- párovanie titulov
+def main_title(text):
+    """Hlavná časť názvu pred dvojbodkou/pomlčkou – ale len ak je dosť výrazná (2+ slová).
+    'Street Fighter: Legenda o Chun-Li' -> 'Street Fighter'; 'Homicide: Hours to Kill' ostane celé,
+    inak by samotné 'Homicide' sedelo na každý súbor s týmto slovom."""
+    text = text or ''
+    main = text.split(':')[0].split(' - ')[0]
+    if main != text and len([w for w in parser.normalize(main).split() if w not in ARTICLES]) < 2:
+        return text.replace(':', ' ').replace(' - ', ' ')
+    return main
+
+
+def title_words(text):
+    words = parser.normalize(main_title(text)).split()
+    return [w for w in words if w not in ARTICLES and (len(w) > 1 or w.isdigit())]
+
+
+def search_variants(*titles):
+    out = []
+    for t in titles:
+        words = title_words(t)
+        if not words:
+            continue
+        q = ' '.join(words)
+        if q not in out:
+            out.append(q)
+    return out
+
+
+def query_variants(*titles):
+    """Dopyty pre Webshare: celý hlavný názov bez diakritiky (aj so 'I', 'a', 'the'),
+    lebo Webshare hľadá lepšie podľa celého názvu."""
+    out = []
+    for t in titles:
+        q = ' '.join(parser.normalize(main_title(t)).split())
+        if q and q not in out:
+            out.append(q)
+    return out
+
+
+def matches_title(name_norm, variants):
+    for v in variants:
+        if all((' %s ' % w) in name_norm for w in v.split()):
+            return True
+    return False
+
+
+def full_words(text):
+    words = parser.normalize(text or '').split()
+    return [w for w in words if w not in ARTICLES and (len(w) > 1 or w.isdigit())]
+
+
+def make_candidate(kind, r):
+    title, orig, date = tmdb_title(kind, r)
+    year = int(date[:4]) if date[:4].isdigit() else 0
+    return {'id': str(r.get('id')), 'kind': kind, 'title': title, 'orig': orig, 'year': year,
+            'main': [v.split() for v in search_variants(orig, title)],
+            'full': [w for w in (full_words(orig), full_words(title)) if w],
+            'r': r}
+
+
+def match_score(f, c):
+    meta = f['meta']
+    if (c['kind'] == 'movie') == bool(meta['episode']):
+        return None
+    name = parser.title_part(f.get('name', ''))
+    if not any(all((' %s ' % w) in name for w in words) for words in c['main']):
+        return None
+    year_ok = 0
+    if c['kind'] == 'movie' and c['year'] and meta['year']:
+        if abs(meta['year'] - c['year']) > 1:
+            return None
+        year_ok = 1
+    matched = max(len([w for w in words if (' %s ' % w) in name]) for words in c['full'])
+    return (year_ok, matched)
+
+
+def assign(files, candidates):
+    """Každý súbor priradí k titulu, ktorý mu sedí najlepšie (napr. Chun-Li nie k Street Fighter 2026)."""
+    groups = {}
+    for f in files:
+        best, best_score = None, None
+        for c in candidates:
+            sc = match_score(f, c)
+            if sc is not None and (best_score is None or sc > best_score):
+                best, best_score = c['id'], sc
+        groups.setdefault(best or 'other', []).append(f)
+    return groups
+
+
+def compete(tid, kind, title, orig, year, files, extra=()):
+    """Ponechá len súbory, ktoré nepatria lepšie inému titulu s podobným názvom."""
+    me = make_candidate(kind, {'id': tid, 'title': title, 'name': title, 'original_title': orig,
+                               'original_name': orig, 'release_date': '%04d' % year if year else ''})
+    me['main'] = [v.split() for v in search_variants(orig, title, *extra)]
+    me['full'] += [w for w in (full_words(x) for x in extra) if w]
+    t = get_tmdb()
+    candidates = [me]
+    if t and me['main']:
+        try:
+            data = t.get('search/%s' % kind, {'query': ' '.join(me['main'][0])}, ttl=86400)
+            candidates += [make_candidate(kind, r) for r in data.get('results', [])[:20]
+                           if str(r.get('id')) != str(tid)]
+        except TMDBError:
+            pass
+    return assign(files, candidates).get(str(tid), [])
+
+
+def movie_runtime(tid):
+    t = get_tmdb()
+    if not t or not tid:
+        return 0
+    try:
+        return int(t.get('movie/%s' % tid, ttl=7 * 86400).get('runtime') or 0)
+    except (TMDBError, ValueError):
+        return 0
+
+
+def episode_runtime(tid, s, e):
+    rt = PARAMS.get('rt')
+    if rt and rt.isdigit() and int(rt):
+        return int(rt)
+    t = get_tmdb()
+    if not t or not tid:
+        return 0
+    try:
+        for ep in t.get('tv/%s/season/%s' % (tid, s), ttl=12 * 3600).get('episodes', []):
+            if ep.get('episode_number') == e and ep.get('runtime'):
+                return int(ep['runtime'])
+        runs = t.get('tv/%s' % tid, ttl=86400).get('episode_run_time') or []
+        return int(runs[0]) if runs else 0
+    except (TMDBError, ValueError):
+        return 0
+
+
+VERSIONS_TTL = 3600
+
+
+def cached_versions(key, build):
+    """Verzie titulu/dielu z cache (1 h) – návrat do zoznamu po prehrávaní je okamžitý aj na Mi Boxe."""
+    cache = load_json('versions_cache.json', {})
+    now = time.time()
+    entry = cache.get(key)
+    if entry and now - entry.get('time', 0) < VERSIONS_TTL:
+        files = entry['files']
+        for f in files:
+            ep = f['meta'].get('episode')
+            f['meta']['episode'] = tuple(ep) if ep else None
+        return sort_versions(files)
+    files = build()
+    if files:
+        cache = dict((k, v) for k, v in cache.items() if now - v.get('time', 0) < VERSIONS_TTL)
+        cache[key] = {'time': now, 'files': files}
+        save_json('versions_cache.json', cache)
+    return files
+
+
+def movie_versions(title, orig, year, tid=None):
+    return cached_versions('m:%s:%s:%s:%s' % (tid or '', title, orig, year),
+                           lambda: _movie_versions(title, orig, year, tid))
+
+
+def _movie_versions(title, orig, year, tid=None):
+    extra = alt_titles('movie', tid)
+    variants = search_variants(orig, title, *extra)
+    client = get_client()
+    seen, files = set(), []
+    for v in query_variants(orig, title, *extra):
+        _, found = search_merged(client, v, limit=100)
+        for f in found:
+            if f['ident'] not in seen:
+                seen.add(f['ident'])
+                files.append(f)
+    out = []
+    for f in prepare(files):
+        meta = f['meta']
+        if meta['episode']:
+            continue
+        if not matches_title(parser.title_part(f.get('name', '')), variants):
+            continue
+        if year and meta['year'] and abs(meta['year'] - year) > 1:
+            continue
+        out.append(f)
+    if tid:
+        out = compete(tid, 'movie', title, orig, year, out, extra)
+    if extra:
+        guess_czech(out, extra[0], orig)
+    annotate_bitrate(out, movie_runtime(tid))
+    return sort_versions(out)
+
+
+def alt_titles(kind, tid):
+    """Český a anglický názov z TMDB – súbory na Webshare sú často pomenované po česky."""
+    t = get_tmdb()
+    out = []
+    if not t or not tid:
+        return out
+    for lang in ('cs-CZ', 'en-US'):
+        try:
+            d = t.get('%s/%s' % (kind, tid), {'language': lang}, ttl=30 * 86400)
+        except TMDBError:
+            continue
+        name = d.get('title') if kind == 'movie' else d.get('name')
+        if name:
+            out.append(name)
+    return out
+
+
+def guess_czech(files, cs_title, orig):
+    """Súbor pomenovaný českým názvom (bez CZ v názve) je takmer vždy s českým dabingom."""
+    cs = search_variants(cs_title)
+    en = search_variants(orig)
+    if not cs or cs == en:
+        return
+    for f in files:
+        name = parser.normalize(f.get('name', ''))
+        if not f['meta']['langs'] and matches_title(name, cs) and not matches_title(name, en):
+            f['meta']['langs'] = ['CZ']
+            f['meta']['dub'] = True
+
+
+def episode_versions(title, orig, season, episode, tid=None):
+    return cached_versions('e:%s:%s:%s:%s:%s' % (tid or '', title, orig, season, episode),
+                           lambda: _episode_versions(title, orig, season, episode, tid))
+
+
+def _episode_versions(title, orig, season, episode, tid=None):
+    extra = alt_titles('tv', tid)
+    variants = search_variants(orig, title, *extra)
+    client = get_client()
+    seen, found = set(), []
+
+    def collect(files):
+        for f in prepare(files):
+            if f['ident'] in seen or f['meta']['episode'] != (season, episode):
+                continue
+            if not matches_title(parser.title_part(f.get('name', '')), variants):
+                continue
+            seen.add(f['ident'])
+            found.append(f)
+
+    # 1) priamo konkrétny diel – rýchle a presné
+    queries = query_variants(orig, title, *extra)
+    for v in queries:
+        for code in ('s%02de%02d' % (season, episode), '%dx%02d' % (season, episode)):
+            _, files = search_merged(client, '%s %s' % (v, code), limit=100)
+            collect(files)
+    # 2) súbory celého seriálu, ak ich už máme (otvorený zoznam sérií) – bez ďalších dopytov
+    for v in queries:
+        collect(series_files(v, cache_only=True))
+    # 3) záloha: prehľadať všetky súbory seriálu
+    if not found:
+        for v in queries:
+            collect(series_files(v))
+    if extra:
+        guess_czech(found, extra[0], orig)
+    annotate_bitrate(found, episode_runtime(tid, season, episode))
+    log('Diel S%02dE%02d %s: %d verzií' % (season, episode, variants, len(found)))
+    return sort_versions(found)
+
+
+# ===================================================================== VIP
+VIP_TTL = 6 * 3600
+VIP_WARN, VIP_DANGER = 7, 3
+
+
+def parse_date(text):
+    """'2027-01-04 12:00:00' -> date. Bez strptime: v Kodi na Androide padá
+    na „'NoneType' object is not callable“ (známa chyba vnoreného Pythonu)."""
+    m = re.match(r'\s*(\d{4})-(\d{1,2})-(\d{1,2})', text or '')
+    if not m:
+        raise ValueError('zlý dátum: %r' % text)
+    return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def vip_from_data(data, user):
+    """Z odpovede user_data: VIP áno/nie, zostávajúce dni a dátum konca."""
+    vip = data.get('vip') == '1'
+    until = (data.get('vip_until') or '').strip()
+    days = None
+    try:
+        end = parse_date(until)
+        days = max(0, (end - datetime.date.today()).days)
+    except ValueError:
+        try:
+            days = int(data.get('vip_days') or 0)
+        except ValueError:
+            days = 0
+    return {'time': time.time(), 'user': user, 'vip': vip, 'days': days if vip else 0,
+            'until': until[:10] if vip else ''}
+
+
+def vip_status(force=False):
+    """Stav VIP z cache (6 h), aby sa hlavné menu na Mi Boxe nespomaľovalo. None = nevieme."""
+    user = setting('username').strip()
+    cache = load_json('vip_cache.json', {})
+    st = cache.get('status')
+    if not force and st and st.get('user') == user and time.time() - st.get('time', 0) < VIP_TTL:
+        return st
+    client = get_client()
+    if not client.has_credentials():
+        return None
+    try:
+        st = vip_from_data(client.user_data(), user)
+    except (WebshareError, URLError, OSError) as exc:
+        log('VIP stav sa nepodarilo zistiť: %s' % exc)
+        old = cache.get('status')
+        return old if old and old.get('user') == user else None
+    cache['status'] = st
+    save_json('vip_cache.json', cache)
+    return st
+
+
+def fmt_date(iso):
+    try:
+        d = parse_date(iso)
+        return '%d. %d. %d' % (d.day, d.month, d.year)
+    except ValueError:
+        return iso
+
+
+def vip_menu_item():
+    """Prvý riadok hlavného menu + upozornenie (najviac raz denne), keď VIP končí."""
+    if not get_client().has_credentials():
+        add_action('[COLOR orange]Prihlás sa na Webshare (nastavenia)[/COLOR]', {'action': 'settings'},
+                   'DefaultUser.png')
+        return
+    st = vip_status()
+    if st is None:
+        add_action('Webshare VIP: [COLOR grey]stav sa nepodarilo zistiť[/COLOR]', {'action': 'account'},
+                   'DefaultUser.png')
+        return
+    days = st['days']
+    if not st['vip']:
+        text, color = 'VIP vypršalo – prehrávanie bude pomalé', 'red'
+    else:
+        text = 'končí dnes' if days == 0 else 'zostáva %d %s' % (days, plural(days, 'deň', 'dni', 'dní'))
+        if st.get('until'):
+            text += ' (do %s)' % fmt_date(st['until'])
+        color = 'red' if days <= VIP_DANGER else 'orange' if days <= VIP_WARN else 'lime'
+    add_action('Webshare VIP: [COLOR %s]%s[/COLOR]' % (color, text), {'action': 'account'},
+               'DefaultUser.png')
+    if st['vip'] and days > VIP_WARN:
+        return
+    cache = load_json('vip_cache.json', {})
+    today = datetime.date.today().isoformat()
+    if cache.get('notified') == today:
+        return
+    cache['notified'] = today
+    save_json('vip_cache.json', cache)
+    if not st['vip']:
+        notify('Webshare VIP vypršalo – prehrávanie bude pomalé', True)
+    elif days == 0:
+        notify('Webshare VIP končí dnes', True)
+    else:
+        notify('Webshare VIP končí o %d %s' % (days, plural(days, 'deň', 'dni', 'dní')), days <= VIP_DANGER)
+
+
+# ===================================================================== hlavné menu
+def root():
+    vip_menu_item()
+    if WATCH.all():
+        add_dir('[B][COLOR yellow]Pokračovať v pozeraní[/COLOR][/B]', {'action': 'continue'},
+                'DefaultInProgressShows.png')
+    add_dir('[B]Filmy[/B]', {'action': 'movies'}, 'DefaultMovies.png')
+    add_dir('[B]Seriály[/B]', {'action': 'tvshows'}, 'DefaultTVShows.png')
+    add_dir('[B]Podľa služby[/B]  [COLOR grey]Netflix, Apple TV+, Disney+, HBO Max…[/COLOR]',
+            {'action': 'providers'}, 'DefaultStudios.png')
+    add_dir('[B]TV kanály[/B]  [COLOR grey]Crime + Investigation, ID, Discovery, Nat Geo…[/COLOR]',
+            {'action': 'channels'}, 'DefaultNetwork.png')
+    add_dir('Práve pridané na Webshare', {'action': 'recent_menu'}, 'DefaultRecentlyAddedMovies.png')
+    add_dir('Hľadať súbory na Webshare', {'action': 'ws_menu'}, 'DefaultAddonsSearch.png')
+    add_dir('História hľadania', {'action': 'history'}, 'DefaultFolder.png')
+    add_action('Môj účet Webshare', {'action': 'account'}, 'DefaultUser.png')
+    sleep_at = xbmcgui.Window(10000).getProperty('domacacinema.sleep')
+    add_action('Časovač vypnutia' + ('  [COLOR yellow](zastaví o %s)[/COLOR]' % sleep_at if sleep_at else ''),
+               {'action': 'sleep_timer'}, 'DefaultIconInfo.png')
+    add_action('Test rýchlosti pripojenia', {'action': 'speed_test'}, 'DefaultNetwork.png')
+    add_action('Nastavenia', {'action': 'settings'}, 'DefaultAddonService.png')
+    end_dir()
+
+
+def provider_logos(t, region):
+    logos = {}
+    for kind in ('movie', 'tv'):
+        try:
+            data = t.get('watch/providers/%s' % kind, {'watch_region': region}, ttl=7 * 86400)
+        except TMDBError:
+            continue
+        for pr in data.get('results', []):
+            if pr.get('logo_path'):
+                logos[str(pr.get('provider_id'))] = tmdb_api.image(pr['logo_path'], 'w300')
+    return logos
+
+
+def providers_menu(region='CZ'):
+    t = need_tmdb()
+    if not t:
+        return
+    logos = provider_logos(t, region)
+    for name, pid, _, _ in (PROVIDERS if region == 'CZ' else PROVIDERS_US):
+        logo = logos.get(pid, 'DefaultStudios.png')
+        add_dir(name, {'action': 'provider', 'pv': pid, 'n': name}, logo, art={'poster': logo})
+    if region == 'CZ':
+        add_dir('[B]Americké služby[/B]  [COLOR grey]Peacock, Paramount+, Hulu…[/COLOR]',
+                {'action': 'providers', 'rg': 'US'}, 'DefaultStudios.png')
+    xbmcplugin.setPluginCategory(HANDLE, 'Americké služby' if region == 'US' else 'Podľa služby')
+    end_dir(cache=True)
+
+
+def provider_menu(pid, name):
+    add_dir('Seriály', {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv'}, 'DefaultTVShows.png')
+    add_dir('Filmy', {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie'}, 'DefaultMovies.png')
+    xbmcplugin.setPluginCategory(HANDLE, name)
+    end_dir(cache=True)
+
+
+def provider_kind_menu(pid, name, kind):
+    icon = 'DefaultTVShows.png' if kind == 'tv' else 'DefaultMovies.png'
+    add_action('[B]Hľadať v %s[/B]' % name,
+               {'action': 'search', 'mode': 'prov', 'pv': pid, 'kind': kind, 'n': name},
+               'DefaultAddonsSearch.png')
+    add_dir('[B]Všetky (A – Z)[/B]', {'action': 'prov_all', 'kind': kind, 'pv': pid}, icon)
+    add_dir('Najpopulárnejšie', {'action': 'tlist', 'kind': kind, 'src': 'prov_pop', 'pv': pid}, icon)
+    add_dir('Najnovšie', {'action': 'tlist', 'kind': kind, 'src': 'prov_new', 'pv': pid}, icon)
+    add_dir('Najlepšie hodnotené', {'action': 'tlist', 'kind': kind, 'src': 'prov_top', 'pv': pid}, icon)
+    xbmcplugin.setPluginCategory(HANDLE, '%s – %s' % (name, 'Seriály' if kind == 'tv' else 'Filmy'))
+    end_dir(cache=True)
+
+
+PROV_ALL_MAX_PAGES = 40
+
+
+def provider_catalog(t, kind, pid):
+    """Celý katalóg služby (max PROV_ALL_MAX_PAGES strán podľa popularity), cache 1 deň."""
+    path = 'discover/%s' % kind
+    region, mt = prov_region(pid)
+    base = {'with_watch_providers': pid, 'watch_region': region,
+            'with_watch_monetization_types': mt, 'sort_by': 'popularity.desc'}
+    first = t.get(path, dict(base, page=1), ttl=86400)
+    total_pages = int(first.get('total_pages') or 1)
+    pages = min(total_pages, PROV_ALL_MAX_PAGES)
+    results = list(first.get('results', []))
+    if pages > 1:
+        progress = xbmcgui.DialogProgress()
+        progress.create(NAME, 'Načítavam katalóg služby…')
+        try:
+            for n in range(2, pages + 1):
+                if progress.iscanceled():
+                    break
+                progress.update(int(100 * n / pages), 'Strana %d z %d' % (n, pages))
+                results += t.get(path, dict(base, page=n), ttl=86400).get('results', [])
+        finally:
+            progress.close()
+    seen, unique = set(), []
+    for r in results:
+        if r.get('id') not in seen:
+            seen.add(r.get('id'))
+            unique.append(r)
+    return unique, total_pages > PROV_ALL_MAX_PAGES
+
+
+def provider_all(kind, pid):
+    """Celý katalóg služby zoradený podľa slovenského názvu (TMDB vie radiť len podľa anglického)."""
+    t = need_tmdb()
+    if not t:
+        return
+    unique, capped = provider_catalog(t, kind, pid)
+    unique.sort(key=lambda r: parser.strip_accents(tmdb_title(kind, r)[0]).lower())
+    genres = genre_map(t, kind)
+    for r in unique:
+        add_tmdb_item(kind, r, genres)
+    if capped:
+        notify('Zobrazujem %d najpopulárnejších titulov' % len(unique))
+    xbmcplugin.setContent(HANDLE, 'movies' if kind == 'movie' else 'tvshows')
+    end_dir()
+
+
+def on_provider(t, kind, tid, pid):
+    try:
+        d = t.get('%s/%s/watch/providers' % (kind, tid), ttl=86400)
+    except TMDBError:
+        return False
+    region, mt = prov_region(pid)
+    entry = d.get('results', {}).get(region) or {}
+    offers = []
+    for key in mt.split('|'):
+        offers += entry.get(key) or []
+    return any(str(x.get('provider_id')) == str(pid) for x in offers)
+
+
+def prov_search(q, kind, pid, name):
+    """Hľadanie v jednej službe: najprv v jej katalógu, potom TMDB hľadanie overené cez dostupnosť."""
+    t = need_tmdb()
+    if not t:
+        return
+    words = parser.strip_accents(q).lower().split()
+    catalog, _ = provider_catalog(t, kind, pid)
+    found, ids = [], set()
+    for r in catalog:
+        title, orig, _ = tmdb_title(kind, r)
+        hay = parser.strip_accents('%s %s' % (title, orig)).lower()
+        if all(w in hay for w in words):
+            found.append(r)
+            ids.add(r.get('id'))
+    try:
+        extra = t.get('search/%s' % kind, {'query': q}, ttl=86400).get('results', [])[:10]
+    except TMDBError:
+        extra = []
+    for r in extra:
+        if r.get('id') not in ids and on_provider(t, kind, r.get('id'), pid):
+            found.append(r)
+            ids.add(r.get('id'))
+    genres = genre_map(t, kind)
+    for r in found:
+        add_tmdb_item(kind, r, genres)
+    if not found:
+        notify('V %s som „%s“ nenašiel' % (name, q))
+    xbmcplugin.setContent(HANDLE, 'movies' if kind == 'movie' else 'tvshows')
+    xbmcplugin.setPluginCategory(HANDLE, '%s: %s' % (name, q))
+    end_dir()
+
+
+# TMDB ID televízií (overené cez /network/<id>)
+CHANNELS = [
+    ('Crime + Investigation', '2392'), ('Investigation Discovery (ID)', '244'),
+    ('Discovery', '64'), ('National Geographic', '43'), ('History', '65'), ('Animal Planet', '91'),
+    ('A&E', '129'),
+]
+CZ_SHOWS_DEFAULT = ['Prvních 48 hodin', 'Lovec vražd', 'Nedokonalá vražda', 'Vraždy lékařů',
+                    'Vražda: Poslední hodiny', 'Vražda v motelu', 'Řekni mi, jak jsem zemřel']
+CHANNEL_NAMES = dict((nid, name) for name, nid in CHANNELS)
+CHAN_CHECK_MAX = 60
+
+
+def channels_menu():
+    t = need_tmdb()
+    if not t:
+        return
+    for name, nid in CHANNELS:
+        logo = 'DefaultStudios.png'
+        try:
+            path = t.get('network/%s' % nid, ttl=30 * 86400).get('logo_path')
+            if path:
+                logo = tmdb_api.image(path, 'w300')
+        except TMDBError:
+            pass
+        add_dir(name, {'action': 'channel', 'nw': nid, 'n': name}, logo, art={'poster': logo})
+    add_dir('[B]České relácie (dabing)[/B]  [COLOR grey]hľadanie podľa českého názvu[/COLOR]',
+            {'action': 'cz_shows'}, 'DefaultTVShows.png')
+    xbmcplugin.setPluginCategory(HANDLE, 'TV kanály')
+    end_dir(cache=True)
+
+
+def channel_menu(nid, name):
+    icon = 'DefaultTVShows.png'
+    add_action('[B]Hľadať v %s[/B]' % name, {'action': 'search', 'mode': 'chan', 'nw': nid, 'n': name},
+               'DefaultAddonsSearch.png')
+    add_dir('[COLOR lime]Overiť dostupnosť na Webshare[/COLOR]', {'action': 'chan_check', 'nw': nid},
+            'DefaultAddonsUpdates.png')
+    add_dir('[B]Všetky (A – Z)[/B]', {'action': 'chan_all', 'nw': nid}, icon)
+    add_dir('Najpopulárnejšie', {'action': 'tlist', 'kind': 'tv', 'src': 'net_pop', 'nw': nid}, icon)
+    add_dir('Najnovšie', {'action': 'tlist', 'kind': 'tv', 'src': 'net_new', 'nw': nid}, icon)
+    add_dir('Najlepšie hodnotené', {'action': 'tlist', 'kind': 'tv', 'src': 'net_top', 'nw': nid}, icon)
+    xbmcplugin.setPluginCategory(HANDLE, name)
+    end_dir(cache=True)
+
+
+def network_catalog(t, nid, max_pages=40):
+    path = 'discover/tv'
+    base = {'with_networks': nid, 'sort_by': 'popularity.desc'}
+    first = t.get(path, dict(base, page=1), ttl=86400)
+    total_pages = int(first.get('total_pages') or 1)
+    pages = min(total_pages, max_pages)
+    results = list(first.get('results', []))
+    if pages > 1:
+        progress = xbmcgui.DialogProgress()
+        progress.create(NAME, 'Načítavam seriály kanála…')
+        try:
+            for n in range(2, pages + 1):
+                if progress.iscanceled():
+                    break
+                progress.update(int(100 * n / pages), 'Strana %d z %d' % (n, pages))
+                results += t.get(path, dict(base, page=n), ttl=86400).get('results', [])
+        finally:
+            progress.close()
+    seen, unique = set(), []
+    for r in results:
+        if r.get('id') not in seen:
+            seen.add(r.get('id'))
+            unique.append(r)
+    return unique, total_pages > max_pages
+
+
+def chan_all(nid):
+    t = need_tmdb()
+    if not t:
+        return
+    shows, capped = network_catalog(t, nid)
+    shows.sort(key=lambda r: parser.strip_accents(tmdb_title('tv', r)[0]).lower())
+    genres = genre_map(t, 'tv')
+    for r in shows:
+        add_tmdb_item('tv', r, genres)
+    if capped:
+        notify('Zobrazujem %d najpopulárnejších seriálov' % len(shows))
+    xbmcplugin.setContent(HANDLE, 'tvshows')
+    end_dir()
+
+
+def chan_search(q, nid, name):
+    t = need_tmdb()
+    if not t:
+        return
+    words = parser.strip_accents(q).lower().split()
+    shows, _ = network_catalog(t, nid)
+    found, ids = [], set()
+    for r in shows:
+        title, orig, _ = tmdb_title('tv', r)
+        if all(w in parser.strip_accents('%s %s' % (title, orig)).lower() for w in words):
+            found.append(r)
+            ids.add(r.get('id'))
+    try:
+        extra = t.get('search/tv', {'query': q}, ttl=86400).get('results', [])[:10]
+    except TMDBError:
+        extra = []
+    for r in extra:
+        if r.get('id') in ids:
+            continue
+        try:
+            nets = t.get('tv/%s' % r['id'], ttl=7 * 86400).get('networks', [])
+        except TMDBError:
+            continue
+        if any(str(x.get('id')) == str(nid) for x in nets):
+            found.append(r)
+            ids.add(r.get('id'))
+    genres = genre_map(t, 'tv')
+    for r in found:
+        add_tmdb_item('tv', r, genres)
+    if not found:
+        notify('Na %s som „%s“ nenašiel' % (name, q))
+    xbmcplugin.setContent(HANDLE, 'tvshows')
+    xbmcplugin.setPluginCategory(HANDLE, '%s: %s' % (name, q))
+    end_dir()
+
+
+def show_availability(client, r):
+    """Koľko rôznych dielov seriálu je na Webshare: (počet dielov, jazyky)."""
+    title, orig, _ = tmdb_title('tv', r)
+    variants = search_variants(orig, title)
+    eps, langs = set(), set()
+    for v in query_variants(orig, title):
+        _, files = search_merged(client, v, limit=100)
+        for f in prepare(files):
+            ep = f['meta']['episode']
+            if ep and matches_title(parser.title_part(f.get('name', '')), variants):
+                eps.add(ep)
+                langs.update(f['meta']['langs'])
+    return len(eps), sorted(langs)
+
+
+def chan_check(nid):
+    """Prejde seriály kanála a ukáže, ktoré sú na Webshare (výsledok platí 1 deň)."""
+    t = need_tmdb()
+    if not t:
+        return
+    shows, _ = network_catalog(t, nid)
+    shows = shows[:CHAN_CHECK_MAX]
+    cache = load_json('avail_cache.json', {})
+    now = time.time()
+    cache = dict((k, v) for k, v in cache.items() if now - v.get('time', 0) < 86400)
+    client = get_client()
+    progress = xbmcgui.DialogProgress()
+    progress.create(NAME, 'Overujem dostupnosť na Webshare…')
+    results = []
+    try:
+        for i, r in enumerate(shows):
+            if progress.iscanceled():
+                break
+            title = tmdb_title('tv', r)[0]
+            progress.update(int(100 * i / max(1, len(shows))), '%d / %d: %s' % (i + 1, len(shows), title))
+            key = '%s:%s' % (nid, r['id'])
+            if key not in cache:
+                count, langs = show_availability(client, r)
+                cache[key] = {'time': now, 'eps': count, 'langs': langs}
+            results.append((r, cache[key]))
+    finally:
+        progress.close()
+        save_json('avail_cache.json', cache)
+    results.sort(key=lambda x: (-x[1]['eps'], parser.strip_accents(tmdb_title('tv', x[0])[0]).lower()))
+    genres = genre_map(t, 'tv')
+    found = 0
+    for r, a in results:
+        if a['eps']:
+            found += 1
+            mark = '[COLOR lime]na Webshare %d %s%s[/COLOR]' % (a['eps'], plural(a['eps'], 'diel', 'diely', 'dielov'),
+                                                    ' · ' + ' '.join(a['langs']) if a['langs'] else '')
+        else:
+            mark = '[COLOR grey]nie je na Webshare[/COLOR]'
+        r = dict(r)
+        add_tmdb_item('tv', r, genres, suffix='   ' + mark)
+    notify('Na Webshare: %d z %d seriálov' % (found, len(results)))
+    xbmcplugin.setContent(HANDLE, 'tvshows')
+    xbmcplugin.setPluginCategory(HANDLE, '%s – dostupnosť' % CHANNEL_NAMES.get(nid, ''))
+    end_dir()
+
+
+def cz_list():
+    items = load_json('cz_shows.json', None)
+    if items is None:
+        items = list(CZ_SHOWS_DEFAULT)
+        save_json('cz_shows.json', items)
+    return items
+
+
+def cz_count(name):
+    """Rýchly odhad, koľko dielov relácie je na Webshare (1 strana, cache 1 deň)."""
+    cache = load_json('avail_cache.json', {})
+    key = 'cz:%s' % name
+    hit = cache.get(key)
+    if hit and time.time() - hit.get('time', 0) < 86400:
+        return hit['eps']
+    variants = search_variants(name)
+    _, files = search_merged(get_client(), query_variants(name)[0], limit=100)
+    eps = set(f['meta']['episode'] or f['ident'] for f in prepare(files)
+              if matches_title(parser.title_part(f.get('name', '')), variants))
+    cache[key] = {'time': time.time(), 'eps': len(eps), 'langs': []}
+    save_json('avail_cache.json', cache)
+    return len(eps)
+
+
+def cz_shows():
+    add_action('[COLOR yellow]+ Pridať reláciu (český názov)[/COLOR]', {'action': 'cz_add'},
+               'DefaultAddSource.png')
+    names = cz_list()
+    progress = xbmcgui.DialogProgress()
+    progress.create(NAME, 'Zisťujem, čo je na Webshare…')
+    try:
+        for i, name in enumerate(names):
+            progress.update(int(100 * i / max(1, len(names))), name)
+            try:
+                count = cz_count(name)
+            except (WebshareError, URLError, OSError):
+                count = -1
+            if count > 0:
+                mark = '[COLOR lime]na Webshare %d %s[/COLOR]' % (count, plural(count, 'súbor/diel', 'súbory/diely', 'súborov/dielov'))
+            elif count == 0:
+                mark = '[COLOR grey]na Webshare nič[/COLOR]'
+            else:
+                mark = ''
+            li_ctx = [('Odstrániť zo zoznamu', 'RunPlugin(%s)' % url(action='cz_del', n=name))]
+            add_dir('%s   %s' % (name, mark), {'action': 'series', 'q': name}, 'DefaultTVShows.png',
+                    context=li_ctx)
+    finally:
+        progress.close()
+    xbmcplugin.setPluginCategory(HANDLE, 'České relácie')
+    end_dir()
+
+
+def cz_add():
+    name = xbmcgui.Dialog().input('Český názov relácie', type=xbmcgui.INPUT_ALPHANUM).strip()
+    if not name:
+        return
+    items = cz_list()
+    if name not in items:
+        items.append(name)
+        save_json('cz_shows.json', items)
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def cz_del(name):
+    items = [x for x in cz_list() if x != name]
+    save_json('cz_shows.json', items)
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def movies_menu():
+    add_action('[B]Hľadať film podľa názvu[/B]', {'action': 'search', 'mode': 'tmdb_movie'},
+               'DefaultAddonsSearch.png')
+    add_dir('Trendy tento týždeň', {'action': 'tlist', 'kind': 'movie', 'src': 'trending'}, 'DefaultMovies.png')
+    add_dir('Rebríček – najpopulárnejšie', {'action': 'tlist', 'kind': 'movie', 'src': 'popular'}, 'DefaultMovies.png')
+    add_dir('Najlepšie hodnotené všetkých čias', {'action': 'tlist', 'kind': 'movie', 'src': 'top'}, 'DefaultMovies.png')
+    add_dir('Nové filmy', {'action': 'tlist', 'kind': 'movie', 'src': 'new'}, 'DefaultRecentlyAddedMovies.png')
+    add_dir('V kinách', {'action': 'tlist', 'kind': 'movie', 'src': 'cinema'}, 'DefaultMovies.png')
+    add_dir('Podľa žánru', {'action': 'genres', 'kind': 'movie'}, 'DefaultGenre.png')
+    add_dir('Podľa roku', {'action': 'years'}, 'DefaultYear.png')
+    add_dir('Zoznam A – Z', {'action': 'az_menu', 'kind': 'movie'}, 'DefaultMovieTitle.png')
+    end_dir(cache=True)
+
+
+def tvshows_menu():
+    add_action('[B]Hľadať seriál podľa názvu[/B]', {'action': 'search', 'mode': 'tmdb_tv'},
+               'DefaultAddonsSearch.png')
+    add_dir('Trendy tento týždeň', {'action': 'tlist', 'kind': 'tv', 'src': 'trending'}, 'DefaultTVShows.png')
+    add_dir('Rebríček – najpopulárnejšie', {'action': 'tlist', 'kind': 'tv', 'src': 'popular'}, 'DefaultTVShows.png')
+    add_dir('Najlepšie hodnotené', {'action': 'tlist', 'kind': 'tv', 'src': 'top'}, 'DefaultTVShows.png')
+    add_dir('Práve vysielané', {'action': 'tlist', 'kind': 'tv', 'src': 'airing'}, 'DefaultTVShows.png')
+    add_dir('Podľa žánru', {'action': 'genres', 'kind': 'tv'}, 'DefaultGenre.png')
+    add_dir('Zoznam A – Z', {'action': 'az_menu', 'kind': 'tv'}, 'DefaultTVShowTitle.png')
+    end_dir(cache=True)
+
+
+def ws_menu():
+    add_action('Hľadať (filmy aj seriály, zoskupené podľa titulu)', {'action': 'search', 'mode': 'movie'}, 'DefaultAddonsSearch.png')
+    add_action('Hľadať súbory (seriál – podľa dielov)', {'action': 'search', 'mode': 'series'},
+               'DefaultAddonsSearch.png')
+    end_dir(cache=True)
+
+
+# ===================================================================== TMDB zoznamy
+LIST_SOURCES = {
+    'movie': {
+        'trending': ('trending/movie/week', {}),
+        'popular': ('movie/popular', {'region': 'CZ'}),
+        'top': ('movie/top_rated', {}),
+        'new': ('discover/movie', {}),
+        'cinema': ('movie/now_playing', {'region': 'CZ'}),
+        'genre': ('discover/movie', {'sort_by': 'popularity.desc', 'vote_count.gte': 50}),
+        'year': ('discover/movie', {'sort_by': 'popularity.desc', 'vote_count.gte': 20}),
+        'search': ('search/movie', {}),
+        'prov_pop': ('discover/movie', {}),
+        'prov_new': ('discover/movie', {}),
+        'prov_top': ('discover/movie', {}),
+    },
+    'tv': {
+        'trending': ('trending/tv/week', {}),
+        'popular': ('tv/popular', {}),
+        'top': ('tv/top_rated', {}),
+        'airing': ('tv/on_the_air', {}),
+        'genre': ('discover/tv', {'sort_by': 'popularity.desc', 'vote_count.gte': 30}),
+        'search': ('search/tv', {}),
+        'prov_pop': ('discover/tv', {}),
+        'prov_new': ('discover/tv', {}),
+        'prov_top': ('discover/tv', {}),
+        'net_pop': ('discover/tv', {}),
+        'net_new': ('discover/tv', {}),
+        'net_top': ('discover/tv', {}),
+    },
+}
+EXTRA_KEYS = ('g', 'y', 'q', 'pv', 'nw')
+WATCH_REGION = 'CZ'
+# TMDB ID služieb (overené cez /watch/providers): (názov, id, región, typ ponuky)
+PROVIDERS = [
+    ('Netflix', '8', 'CZ', 'flatrate'), ('Apple TV+', '350', 'CZ', 'flatrate'),
+    ('Disney+', '337', 'CZ', 'flatrate'), ('HBO Max', '1899', 'CZ', 'flatrate'),
+    ('Prime Video', '119', 'CZ', 'flatrate'), ('SkyShowtime', '1773', 'CZ', 'flatrate'),
+    ('Oneplay', '2536', 'CZ', 'flatrate'), ('Prima+', '1928', 'CZ', 'flatrate'),
+]
+PROVIDERS_US = [
+    ('Peacock', '386', 'US', 'flatrate'), ('Paramount+', '2303', 'US', 'flatrate'),
+    ('Hulu', '15', 'US', 'flatrate'), ('Starz', '43', 'US', 'flatrate'),
+    ('AMC+', '526', 'US', 'flatrate'), ('MGM+', '34', 'US', 'flatrate'),
+    ('BritBox', '151', 'US', 'flatrate'), ('Crunchyroll', '283', 'US', 'flatrate'),
+    ('Shudder', '99', 'US', 'flatrate'), ('Discovery+', '520', 'US', 'flatrate'),
+    ('Tubi (zdarma)', '73', 'US', 'free|ads'), ('Pluto TV (zdarma)', '300', 'US', 'free|ads'),
+    ('The Roku Channel (zdarma)', '207', 'US', 'free|ads'),
+]
+PROV_INFO = dict((pid, (name, region, mt)) for name, pid, region, mt in PROVIDERS + PROVIDERS_US)
+
+
+def prov_region(pid):
+    return PROV_INFO.get(str(pid), ('', WATCH_REGION, 'flatrate'))[1:]
+
+
+def source_request(kind, src):
+    path, base = LIST_SOURCES[kind][src]
+    p = dict(base)
+    if src == 'new':
+        today = datetime.date.today()
+        p.update({'sort_by': 'popularity.desc', 'with_release_type': '4|5', 'vote_count.gte': 10,
+                  'release_date.gte': (today - datetime.timedelta(days=180)).isoformat(),
+                  'release_date.lte': today.isoformat()})
+    if src == 'genre':
+        p['with_genres'] = PARAMS.get('g', '')
+    if src == 'year':
+        p['primary_release_year'] = PARAMS.get('y', '')
+    if src == 'search':
+        p['query'] = PARAMS.get('q', '')
+    if src.startswith('net_'):
+        today = datetime.date.today().isoformat()
+        p['with_networks'] = PARAMS.get('nw', '')
+        if src == 'net_pop':
+            p['sort_by'] = 'popularity.desc'
+        elif src == 'net_new':
+            p.update({'sort_by': 'first_air_date.desc', 'first_air_date.lte': today})
+        else:
+            p.update({'sort_by': 'vote_average.desc', 'vote_count.gte': 20})
+    if src.startswith('prov_'):
+        today = datetime.date.today().isoformat()
+        date_key = 'primary_release_date' if kind == 'movie' else 'first_air_date'
+        region, mt = prov_region(PARAMS.get('pv', ''))
+        p.update({'with_watch_providers': PARAMS.get('pv', ''), 'watch_region': region,
+                  'with_watch_monetization_types': mt})
+        if src == 'prov_pop':
+            p['sort_by'] = 'popularity.desc'
+        elif src == 'prov_new':
+            p.update({'sort_by': date_key + '.desc', date_key + '.lte': today, 'vote_count.gte': 5})
+        else:
+            p.update({'sort_by': 'vote_average.desc',
+                      'vote_count.gte': 200 if kind == 'movie' else 100})
+    return path, p
+
+
+def genre_map(t, kind):
+    data = t.get('genre/%s/list' % kind, ttl=7 * 86400)
+    return dict((g['id'], g['name']) for g in data.get('genres', []))
+
+
+def fill_overviews(t, path, params, results):
+    """Keď chýba slovenský popis, doplníme český (jedna požiadavka navyše)."""
+    if t.lang == 'cs-CZ' or all(r.get('overview') for r in results):
+        return
+    try:
+        cz = t.get(path, dict(params, language='cs-CZ'))
+    except TMDBError:
+        return
+    by_id = dict((r.get('id'), r) for r in cz.get('results', []))
+    for r in results:
+        if not r.get('overview') and r.get('id') in by_id:
+            r['overview'] = by_id[r['id']].get('overview', '')
+
+
+def tmdb_title(kind, r):
+    if kind == 'movie':
+        return (r.get('title') or r.get('original_title') or '', r.get('original_title') or '',
+                r.get('release_date') or '')
+    return (r.get('name') or r.get('original_name') or '', r.get('original_name') or '',
+            r.get('first_air_date') or '')
+
+
+def watch_mark(label, key, info=None, context=None):
+    state, pct = WATCH.state(key)
+    if state == 'watched':
+        label = '[COLOR lime][videné][/COLOR] ' + label
+        if info is not None:
+            info['playcount'] = 1
+    elif state == 'progress':
+        label += '  [COLOR yellow]▶ %d %%[/COLOR]' % pct
+    if context is not None:
+        if state == 'watched':
+            context.append(('Označiť ako nevidené', 'RunPlugin(%s)' % url(action='mark', key=key, w=0)))
+        else:
+            context.append(('Označiť ako videné', 'RunPlugin(%s)' % url(action='mark', key=key, w=1)))
+    return label
+
+
+def add_tmdb_item(kind, r, genres, suffix=''):
+    title, orig, date = tmdb_title(kind, r)
+    year = int(date[:4]) if date[:4].isdigit() else 0
+    rating = r.get('vote_average') or 0
+    label = title + (' (%d)' % year if year else '')
+    if rating:
+        label += '  [COLOR gold]★ %.1f[/COLOR]' % rating
+    label += suffix
+    art = {'poster': tmdb_api.image(r.get('poster_path')),
+           'thumb': tmdb_api.image(r.get('poster_path'), 'w342') or 'DefaultVideo.png',
+           'fanart': tmdb_api.image(r.get('backdrop_path'), 'w1280') or FANART}
+    plot = r.get('overview') or ''
+    if orig and orig != title:
+        plot = '[I]%s[/I]\n%s' % (orig, plot)
+    info = {'title': title, 'originaltitle': orig, 'plot': plot, 'year': year,
+            'rating': rating, 'votes': r.get('vote_count') or 0, 'premiered': date,
+            'genre': [genres[g] for g in r.get('genre_ids', []) if g in genres],
+            'mediatype': 'movie' if kind == 'movie' else 'tvshow'}
+    if kind == 'movie':
+        params = {'id': r['id'], 't': title, 'o': orig, 'y': year}
+        context = [('Stiahnuť najlepšiu verziu',
+                    'RunPlugin(%s)' % url(action='download_best', k='movie', **params))]
+        label = watch_mark(label, 'm:%s' % r['id'], info, context)
+        if setting_bool('autoplay'):
+            context.append(('Zobraziť všetky verzie',
+                            'Container.Update(%s)' % url(action='movie', **params)))
+            add_playable(label, dict(params, action='movie_play'), art, info, context)
+        else:
+            add_dir(label, dict(params, action='movie'), art=art, info=info, context=context)
+    else:
+        add_dir(label, {'action': 'show', 'id': r['id'], 't': title, 'o': orig},
+                art=art, info=info)
+
+
+def tlist(kind, src, page):
+    t = need_tmdb()
+    if not t:
+        return
+    path, p = source_request(kind, src)
+    p['page'] = page
+    data = t.get(path, p, ttl=3 * 3600)
+    results = [r for r in data.get('results', []) if r.get('media_type', kind) == kind]
+    fill_overviews(t, path, p, results)
+    genres = genre_map(t, kind)
+    for r in results:
+        add_tmdb_item(kind, r, genres)
+    pages = min(int(data.get('total_pages') or 1), 500)
+    if page < pages:
+        nxt = {'action': 'tlist', 'kind': kind, 'src': src, 'page': page + 1}
+        nxt.update(dict((k, PARAMS[k]) for k in EXTRA_KEYS if k in PARAMS))
+        add_dir('[COLOR yellow]Ďalšia strana (%d / %d) »[/COLOR]' % (page + 1, pages), nxt)
+    if not results:
+        notify('Nič sa nenašlo')
+    xbmcplugin.setContent(HANDLE, 'movies' if kind == 'movie' else 'tvshows')
+    end_dir()
+
+
+def genres_menu(kind):
+    t = need_tmdb()
+    if not t:
+        return
+    for gid, name in sorted(genre_map(t, kind).items(), key=lambda x: parser.strip_accents(x[1])):
+        add_dir(name, {'action': 'tlist', 'kind': kind, 'src': 'genre', 'g': gid}, 'DefaultGenre.png')
+    end_dir(cache=True)
+
+
+def years_menu():
+    for y in range(datetime.date.today().year, 1949, -1):
+        add_dir(str(y), {'action': 'tlist', 'kind': 'movie', 'src': 'year', 'y': y}, 'DefaultYear.png')
+    end_dir(cache=True)
+
+
+# ---------------------------------------------------------------- A – Z
+AZ_LETTERS = ['0-9'] + [chr(c) for c in range(ord('A'), ord('Z') + 1)]
+
+
+def az_key(kind, r):
+    text = r.get('original_title') if kind == 'movie' else r.get('original_name')
+    text = parser.strip_accents(text or '').strip().upper()
+    if not text:
+        return '~'
+    c = text[0]
+    if c.isdigit():
+        return '0'
+    return c if 'A' <= c <= 'Z' else '~'
+
+
+def az_request(kind):
+    if kind == 'movie':
+        return 'discover/movie', {'sort_by': 'original_title.asc', 'vote_count.gte': 300}
+    return 'discover/tv', {'sort_by': 'original_name.asc', 'vote_count.gte': 150}
+
+
+def az_menu(kind):
+    for letter in AZ_LETTERS:
+        add_dir(letter, {'action': 'az', 'kind': kind, 'l': letter}, 'DefaultFolder.png')
+    end_dir(cache=True)
+
+
+def az_start_page(t, kind, letter):
+    """Binárne vyhľadá prvú stranu, kde začínajú názvy na dané písmeno (výsledok sa pamätá 7 dní)."""
+    if letter == '0-9':
+        return 1
+    cache = load_json('az_pages.json', {})
+    ck = '%s|%s|%s' % (kind, t.lang, letter)
+    hit = cache.get(ck)
+    if hit and time.time() - hit[1] < 7 * 86400:
+        return hit[0]
+    path, base = az_request(kind)
+
+    def page_data(n):
+        return t.get(path, dict(base, page=n), ttl=7 * 86400)
+
+    first = page_data(1)
+    lo, hi = 1, min(int(first.get('total_pages') or 1), 500)
+    progress = xbmcgui.DialogProgress()
+    progress.create(NAME, 'Hľadám písmeno %s…' % letter)
+    try:
+        step = 0
+        while lo < hi:
+            mid = (lo + hi) // 2
+            step += 1
+            progress.update(min(95, step * 11))
+            res = page_data(mid).get('results', [])
+            last = az_key(kind, res[-1]) if res else '~'
+            if last >= letter:
+                hi = mid
+            else:
+                lo = mid + 1
+    finally:
+        progress.close()
+    cache[ck] = [lo, time.time()]
+    save_json('az_pages.json', cache)
+    return lo
+
+
+def az_list(kind, letter, page):
+    t = need_tmdb()
+    if not t:
+        return
+    if not page:
+        page = az_start_page(t, kind, letter)
+    path, base = az_request(kind)
+    data = t.get(path, dict(base, page=page), ttl=7 * 86400)
+    want = '0' if letter == '0-9' else letter
+    results = data.get('results', [])
+    shown = [r for r in results if az_key(kind, r) == want]
+    fill_overviews(t, path, dict(base, page=page), shown)
+    genres = genre_map(t, kind)
+    for r in shown:
+        add_tmdb_item(kind, r, genres)
+    pages = min(int(data.get('total_pages') or 1), 500)
+    if results and az_key(kind, results[-1]) == want and page < pages:
+        add_dir('[COLOR yellow]Ďalej na %s »[/COLOR]' % letter,
+                {'action': 'az', 'kind': kind, 'l': letter, 'page': page + 1})
+    if not shown:
+        notify('Na písmeno %s nič nie je' % letter)
+    xbmcplugin.setContent(HANDLE, 'movies' if kind == 'movie' else 'tvshows')
+    end_dir()
+
+
+# ===================================================================== film
+def movie(tid, title, orig, year):
+    versions = movie_versions(title, orig, year, tid)
+    if not versions:
+        notify('Na Webshare som „%s“ nenašiel' % title)
+    art = movie_art(tid)
+    add_files(versions, art, {'k': 'movie', 'id': tid, 't': title, 'o': orig, 'y': year})
+    xbmcplugin.setContent(HANDLE, 'videos')
+    xbmcplugin.setPluginCategory(HANDLE, title)
+    end_dir()
+
+
+def movie_art(tid):
+    t = get_tmdb()
+    if not t:
+        return {}
+    try:
+        d = t.get('movie/%s' % tid, ttl=7 * 86400)
+    except TMDBError:
+        return {}
+    return {'poster': tmdb_api.image(d.get('poster_path')),
+            'fanart': tmdb_api.image(d.get('backdrop_path'), 'w1280') or FANART}
+
+
+def movie_play(title, orig, year, tid=None):
+    versions = movie_versions(title, orig, year, tid)
+    if not versions:
+        notify('Na Webshare som „%s“ nenašiel' % title, True)
+        xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+        return
+    log('Automaticky vybraté: %s' % versions[0].get('name'))
+    start_playback([f['ident'] for f in versions[:6]],
+                   dict(PARAMS, k='movie', id=tid or PARAMS.get('id', ''), t=title, o=orig, y=year), title)
+
+
+# ===================================================================== seriál
+def show_files(tid, title, orig):
+    """Všetky diely seriálu, ktoré sú na Webshare: {(s, e): [verzie]} (cache 1 h)."""
+    extra = alt_titles('tv', tid)
+    variants = search_variants(orig, title, *extra)
+    eps, seen, everything = {}, set(), []
+    for q in query_variants(orig, title, *extra):
+        for f in prepare(series_files(q)):
+            ep = f['meta']['episode']
+            if not ep or f['ident'] in seen:
+                continue
+            if not matches_title(parser.title_part(f.get('name', '')), variants):
+                continue
+            seen.add(f['ident'])
+            everything.append(f)
+            eps.setdefault(ep, []).append(f)
+    if extra:
+        guess_czech(everything, extra[0], orig)
+    return eps
+
+
+def ws_badge(files):
+    """'WS 1080p CZ' pre zoznam dielov."""
+    best, langs = group_summary(files)
+    return '[COLOR lime]WS %s%s[/COLOR]' % (best, (' ' + ' '.join(langs)) if langs else '')
+
+
+def show_available(tid, title, orig):
+    """Zoznam len tých dielov, ktoré na Webshare naozaj sú."""
+    eps = show_files(tid, title, orig)
+    t = get_tmdb()
+    names = {}
+    if t:
+        for sn in sorted(set(s for s, _ in eps)):
+            try:
+                for ep in t.get('tv/%s/season/%s' % (tid, sn), ttl=12 * 3600).get('episodes', []):
+                    names[(sn, ep.get('episode_number'))] = ep
+            except TMDBError:
+                pass
+    autoplay = setting_bool('autoplay')
+    for (sn, en) in sorted(eps):
+        ep = names.get((sn, en), {})
+        label = 'S%02dE%02d  %s   %s  [COLOR grey](%d %s)[/COLOR]' % (
+            sn, en, ep.get('name') or '', ws_badge(eps[(sn, en)]), len(eps[(sn, en)]),
+            plural(len(eps[(sn, en)]), 'verzia', 'verzie', 'verzií'))
+        info = {'title': ep.get('name') or label, 'plot': ep.get('overview') or '', 'tvshowtitle': title,
+                'season': sn, 'episode': en, 'mediatype': 'episode'}
+        still = tmdb_api.image(ep.get('still_path'), 'w300')
+        art = {'thumb': still or 'DefaultTVShows.png', 'fanart': FANART}
+        params = {'id': tid, 's': sn, 'e': en, 't': title, 'o': orig, 'en': ep.get('name') or '',
+                  'rt': ep.get('runtime') or 0}
+        context = [('Stiahnuť najlepšiu verziu', 'RunPlugin(%s)' % url(action='download_best', k='tv', **params))]
+        label = watch_mark(label, 'e:%s:%s:%s' % (tid, sn, en), info, context)
+        if autoplay:
+            add_playable(label, dict(params, action='episode_play'), art, info, context)
+        else:
+            add_dir(label, dict(params, action='episode'), art=art, info=info, context=context)
+    if not eps:
+        notify('Na Webshare som k „%s“ nenašiel žiadne diely' % title)
+    xbmcplugin.setContent(HANDLE, 'episodes')
+    xbmcplugin.setPluginCategory(HANDLE, '%s – na Webshare' % title)
+    end_dir()
+
+
+def show(tid, title, orig):
+    t = need_tmdb()
+    if not t:
+        return
+    d = t.get('tv/%s' % tid, ttl=86400)
+    seasons = [s for s in d.get('seasons', []) if s.get('season_number', 0) > 0] or d.get('seasons', [])
+    if len(seasons) == 1:
+        season(tid, seasons[0]['season_number'], title, orig)
+        return
+    fan = tmdb_api.image(d.get('backdrop_path'), 'w1280') or FANART
+    eps = show_files(tid, title, orig)
+    total = len(eps)
+    if total:
+        add_dir('[B][COLOR lime]Na Webshare: %d %s – zobraziť všetky[/COLOR][/B]'
+                % (total, plural(total, 'diel', 'diely', 'dielov')),
+                {'action': 'show_ws', 'id': tid, 't': title, 'o': orig},
+                tmdb_api.image(d.get('poster_path')) or 'DefaultTVShows.png',
+                art={'fanart': fan})
+    else:
+        add_action('[COLOR grey]Na Webshare som k tomuto seriálu nenašiel žiadne diely[/COLOR]',
+                   {'action': 'noop'}, 'DefaultIconInfo.png')
+    for s in seasons:
+        n = s.get('season_number', 0)
+        count = s.get('episode_count') or 0
+        year = (s.get('air_date') or '')[:4]
+        on_ws = len([1 for (sn, _) in eps if sn == n])
+        ws_txt = (' · [COLOR lime]na Webshare %d[/COLOR]' % on_ws) if on_ws else ' · [COLOR grey]na Webshare 0[/COLOR]'
+        label = '%s  [COLOR grey](%d %s%s)[/COLOR]%s' % (
+            s.get('name') or '%d. séria' % n, count, plural(count, 'diel', 'diely', 'dielov'),
+            ', ' + year if year else '', ws_txt)
+        poster = tmdb_api.image(s.get('poster_path') or d.get('poster_path'))
+        add_dir(label, {'action': 'season', 'id': tid, 's': n, 't': title, 'o': orig},
+                art={'poster': poster, 'thumb': poster or 'DefaultTVShows.png', 'fanart': fan},
+                info={'title': label, 'plot': s.get('overview') or d.get('overview') or '',
+                      'tvshowtitle': title, 'season': n, 'mediatype': 'season'})
+    xbmcplugin.setContent(HANDLE, 'seasons')
+    xbmcplugin.setPluginCategory(HANDLE, title)
+    end_dir()
+
+
+def season(tid, n, title, orig):
+    t = need_tmdb()
+    if not t:
+        return
+    d = t.get('tv/%s/season/%s' % (tid, n), ttl=12 * 3600)
+    show_d = t.get('tv/%s' % tid, ttl=86400)
+    fan = tmdb_api.image(show_d.get('backdrop_path'), 'w1280') or FANART
+    autoplay = setting_bool('autoplay')
+    today = datetime.date.today().isoformat()
+    eps = show_files(tid, title, orig)
+    for e in d.get('episodes', []):
+        en = e.get('episode_number', 0)
+        aired = e.get('air_date') or ''
+        label = 'S%02dE%02d  %s' % (n, en, e.get('name') or '')
+        if aired and aired > today:
+            label = '[COLOR grey]%s  (vyjde %s)[/COLOR]' % (label, aired)
+        elif (n, en) in eps:
+            label += '   ' + ws_badge(eps[(n, en)])
+        else:
+            label = '[COLOR grey]%s  · nie je na Webshare[/COLOR]' % label
+        still = tmdb_api.image(e.get('still_path'), 'w300')
+        art = {'thumb': still or tmdb_api.image(d.get('poster_path'), 'w342') or 'DefaultTVShows.png',
+               'poster': tmdb_api.image(d.get('poster_path') or show_d.get('poster_path')),
+               'fanart': fan}
+        info = {'title': e.get('name') or label, 'plot': e.get('overview') or '', 'premiered': aired,
+                'tvshowtitle': title, 'season': n, 'episode': en, 'mediatype': 'episode',
+                'rating': e.get('vote_average') or 0, 'votes': e.get('vote_count') or 0}
+        params = {'id': tid, 's': n, 'e': en, 't': title, 'o': orig, 'en': e.get('name') or '',
+                  'rt': e.get('runtime') or 0}
+        context = [('Stiahnuť najlepšiu verziu',
+                    'RunPlugin(%s)' % url(action='download_best', k='tv', **params))]
+        label = watch_mark(label, 'e:%s:%s:%s' % (tid, n, en), info, context)
+        if autoplay:
+            context.append(('Zobraziť všetky verzie',
+                            'Container.Update(%s)' % url(action='episode', **params)))
+            add_playable(label, dict(params, action='episode_play'), art, info, context)
+        else:
+            add_dir(label, dict(params, action='episode'), art=art, info=info, context=context)
+    xbmcplugin.setContent(HANDLE, 'episodes')
+    xbmcplugin.setPluginCategory(HANDLE, '%s – %d. séria' % (title, n))
+    end_dir()
+
+
+def episode(title, orig, s, e, tid=None):
+    versions = episode_versions(title, orig, s, e, tid)
+    if not versions:
+        notify('Diel S%02dE%02d som na Webshare nenašiel' % (s, e))
+    art = None
+    t = get_tmdb()
+    if t and tid:
+        try:
+            d = t.get('tv/%s' % tid, ttl=86400)
+            art = {'poster': tmdb_api.image(d.get('poster_path')),
+                   'fanart': tmdb_api.image(d.get('backdrop_path'), 'w1280') or FANART}
+        except TMDBError:
+            pass
+    add_files(versions, art, {'k': 'tv', 'id': tid or '', 't': title, 'o': orig, 's': s, 'e': e,
+                               'en': PARAMS.get('en', ''), 'rt': PARAMS.get('rt', 0)})
+    xbmcplugin.setContent(HANDLE, 'videos')
+    xbmcplugin.setPluginCategory(HANDLE, '%s S%02dE%02d' % (title, s, e))
+    end_dir()
+
+
+def episode_play(title, orig, s, e, tid=None):
+    versions = episode_versions(title, orig, s, e, tid)
+    if not versions:
+        notify('Diel S%02dE%02d som na Webshare nenašiel' % (s, e), True)
+        xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+        return
+    start_playback([f['ident'] for f in versions[:6]],
+                   dict(PARAMS, k='tv', id=tid or PARAMS.get('id', ''), t=title, o=orig, s=s, e=e),
+                   '%s S%02dE%02d' % (title, s, e))
+
+
+# ===================================================================== Webshare – priame hľadanie
+def search(mode):
+    headings = {'movie': 'Hľadať súbory na Webshare', 'series': 'Hľadať seriál na Webshare',
+                'tmdb_movie': 'Hľadať film', 'tmdb_tv': 'Hľadať seriál'}
+    extra = {}
+    if mode == 'chan':
+        extra = {'nw': PARAMS.get('nw', ''), 'n': PARAMS.get('n', '')}
+        headings['chan'] = 'Hľadať v %s' % extra['n']
+    if mode == 'prov':
+        extra = {'pv': PARAMS.get('pv', ''), 'kind': PARAMS.get('kind', 'tv'), 'n': PARAMS.get('n', '')}
+        headings['prov'] = 'Hľadať v %s – %s' % (extra['n'], 'seriály' if extra['kind'] == 'tv' else 'filmy')
+    q = xbmcgui.Dialog().input(headings.get(mode, 'Hľadať'), type=xbmcgui.INPUT_ALPHANUM).strip()
+    if not q:
+        return
+    add_history(q, mode, extra)
+    xbmc.executebuiltin('Container.Update(%s)' % history_target(q, mode, extra))
+
+
+def search_groups(q):
+    t = get_tmdb()
+    files = prepare(series_files(q))
+    if not t:
+        return None, files, {}
+    data = t.get('search/multi', {'query': q}, ttl=86400)
+    candidates = [make_candidate(r['media_type'], r) for r in data.get('results', [])
+                  if r.get('media_type') in ('movie', 'tv')][:20]
+    return candidates, files, assign(files, candidates)
+
+
+def group_summary(files):
+    best = max(parser.quality_rank(f['meta']) for f in files)
+    best_label = 'CAM' if best == 0 else parser.quality_label(
+        max(f['meta']['quality'] for f in files if parser.quality_rank(f['meta']) == best))
+    langs = sorted(set(l for f in files for l in f['meta']['langs']))
+    return best_label, langs
+
+
+def results(q, page=0):
+    candidates, files, groups = search_groups(q)
+    if candidates is None:
+        add_files(sort_versions(files))
+        end_dir()
+        return
+    genres = {}
+    for c in candidates:
+        found = groups.get(c['id'])
+        if not found:
+            continue
+        r = c['r']
+        best, langs = group_summary(found)
+        if c['kind'] == 'movie':
+            count = len(found)
+            extra = '%d %s' % (count, plural(count, 'verzia', 'verzie', 'verzií'))
+        else:
+            eps = len(set(f['meta']['episode'] for f in found))
+            extra = 'seriál · %d %s' % (eps, plural(eps, 'diel', 'diely', 'dielov'))
+        label = '%s%s   [COLOR gold]%s[/COLOR]%s · %s' % (
+            c['title'], ' (%d)' % c['year'] if c['year'] else '', best,
+            ' · [COLOR lightskyblue]%s[/COLOR]' % ' '.join(langs) if langs else '', extra)
+        art = {'poster': tmdb_api.image(r.get('poster_path')),
+               'thumb': tmdb_api.image(r.get('poster_path'), 'w342') or 'DefaultVideo.png',
+               'fanart': tmdb_api.image(r.get('backdrop_path'), 'w1280') or FANART}
+        plot = r.get('overview') or ''
+        if c['orig'] and c['orig'] != c['title']:
+            plot = '[I]%s[/I]\n%s' % (c['orig'], plot)
+        info = {'title': c['title'], 'originaltitle': c['orig'], 'plot': plot, 'year': c['year'],
+                'rating': r.get('vote_average') or 0, 'votes': r.get('vote_count') or 0,
+                'mediatype': 'movie' if c['kind'] == 'movie' else 'tvshow'}
+        if c['kind'] == 'movie':
+            add_dir(label, {'action': 'group', 'q': q, 'id': c['id']}, art=art, info=info)
+        else:
+            add_dir(label, {'action': 'show', 'id': c['id'], 't': c['title'], 'o': c['orig']},
+                    art=art, info=info)
+    other = groups.get('other', [])
+    if other:
+        add_dir('[COLOR grey]Ostatné súbory (%d)[/COLOR]' % len(other),
+                {'action': 'group', 'q': q, 'id': 'other'}, 'DefaultFolder.png')
+    if not files:
+        notify('Na Webshare sa nič nenašlo')
+    xbmcplugin.setContent(HANDLE, 'movies')
+    xbmcplugin.setPluginCategory(HANDLE, q)
+    end_dir()
+
+
+def group(q, gid):
+    candidates, files, groups = search_groups(q)
+    chosen = groups.get(gid, []) if candidates is not None else files
+    art = {}
+    for c in candidates or []:
+        if c['id'] == gid:
+            art = {'poster': tmdb_api.image(c['r'].get('poster_path')),
+                   'fanart': tmdb_api.image(c['r'].get('backdrop_path'), 'w1280') or FANART}
+            xbmcplugin.setPluginCategory(HANDLE, c['title'])
+    add_files(sort_versions(chosen), art)
+    xbmcplugin.setContent(HANDLE, 'videos')
+    end_dir()
+
+
+RECENT_TTL = 1800
+RECENT_MAX_TITLES = 40
+
+
+def recent_queries():
+    y = datetime.date.today().year
+    return [str(y), str(y - 1), 'cz', 'sk', '1080p']
+
+
+def recent_files():
+    """Najnovšie nahratia. Webshare nedá dátum ani prázdne hľadanie, preto viac všeobecných
+    dopytov zoradených od najnovších, spojených striedavo (zachová sa približné poradie)."""
+    cache = load_json('recent_cache.json', {})
+    if cache and time.time() - cache.get('time', 0) < RECENT_TTL:
+        return cache['files']
+    client = get_client()
+    lists = []
+    queries = recent_queries()
+    progress = xbmcgui.DialogProgress()
+    progress.create(NAME, 'Načítavam najnovšie nahratia…')
+    try:
+        for i, q in enumerate(queries):
+            progress.update(int(100 * i / len(queries)))
+            _, files = client.search(q, sort='recent', limit=100)
+            lists.append(files)
+    finally:
+        progress.close()
+    merged, seen = [], set()
+    for i in range(max([len(l) for l in lists] or [0])):
+        for l in lists:
+            if i < len(l) and l[i].get('ident') not in seen:
+                seen.add(l[i].get('ident'))
+                merged.append(l[i])
+    keep = ('ident', 'name', 'size', 'img', 'password', 'positive_votes', 'negative_votes')
+    merged = [dict((k, f.get(k, '')) for k in keep) for f in merged]
+    save_json('recent_cache.json', {'time': time.time(), 'files': merged})
+    return merged
+
+
+def recent_groups(kind):
+    groups = {}
+    for f in prepare(recent_files()):
+        is_ep = bool(f['meta']['episode'])
+        if is_ep != (kind == 'tv'):
+            continue
+        title, year = parser.clean_title(f.get('name', ''))
+        if len(title) < 2:
+            continue
+        key = (title, 0 if kind == 'tv' else (year or 0))
+        groups.setdefault(key, []).append(f)
+    return groups
+
+
+def recent_menu():
+    add_dir('Filmy', {'action': 'recent', 'kind': 'movie'}, 'DefaultMovies.png')
+    add_dir('Seriály – nové diely', {'action': 'recent', 'kind': 'tv'}, 'DefaultTVShows.png')
+    add_dir('Všetky súbory (zoznam)', {'action': 'recent_all'}, 'DefaultFolder.png')
+    add_action('[COLOR grey]Obnoviť[/COLOR]', {'action': 'recent_refresh'}, 'DefaultAddonsUpdates.png')
+    end_dir()
+
+
+def recent(kind):
+    groups = recent_groups(kind)
+    t = get_tmdb()
+    progress = xbmcgui.DialogProgress()
+    progress.create(NAME, 'Priraďujem plagáty…')
+    shown = 0
+    try:
+        items = list(groups.items())[:RECENT_MAX_TITLES]
+        for i, ((title, year), files) in enumerate(items):
+            progress.update(int(100 * i / max(1, len(items))))
+            best, langs = group_summary(files)
+            if kind == 'tv':
+                eps = sorted(set(f['meta']['episode'] for f in files))
+                extra = ', '.join('S%02dE%02d' % e for e in eps[:3]) + ('…' if len(eps) > 3 else '')
+            else:
+                extra = '%d %s' % (len(files), plural(len(files), 'verzia', 'verzie', 'verzií'))
+            tail = '   [COLOR gold]%s[/COLOR]%s · %s' % (
+                best, ' · [COLOR lightskyblue]%s[/COLOR]' % ' '.join(langs) if langs else '', extra)
+            c = None
+            if t:
+                try:
+                    params = {'query': title}
+                    if year:
+                        params['year' if kind == 'movie' else 'first_air_date_year'] = year
+                    res = t.get('search/%s' % kind, params, ttl=7 * 86400).get('results', [])
+                    if res:
+                        cand = make_candidate(kind, res[0])
+                        if any(match_score(f, cand) is not None for f in files):
+                            c = cand
+                except TMDBError:
+                    pass
+            if c:
+                r = c['r']
+                label = c['title'] + (' (%d)' % c['year'] if c['year'] else '') + tail
+                art = {'poster': tmdb_api.image(r.get('poster_path')),
+                       'thumb': tmdb_api.image(r.get('poster_path'), 'w342') or 'DefaultVideo.png',
+                       'fanart': tmdb_api.image(r.get('backdrop_path'), 'w1280') or FANART}
+                info = {'title': c['title'], 'originaltitle': c['orig'], 'plot': r.get('overview') or '',
+                        'year': c['year'], 'rating': r.get('vote_average') or 0,
+                        'votes': r.get('vote_count') or 0,
+                        'mediatype': 'movie' if kind == 'movie' else 'tvshow'}
+                if kind == 'movie':
+                    add_dir(label, {'action': 'movie', 'id': c['id'], 't': c['title'], 'o': c['orig'],
+                                    'y': c['year']}, art=art, info=info)
+                else:
+                    add_dir(label, {'action': 'show', 'id': c['id'], 't': c['title'], 'o': c['orig']},
+                            art=art, info=info)
+            else:
+                label = title.title() + (' (%d)' % year if year else '') + tail
+                add_dir(label, {'action': 'recent_group', 'kind': kind, 't': title, 'y': year or 0},
+                        'DefaultVideo.png')
+            shown += 1
+    finally:
+        progress.close()
+    if not shown:
+        notify('Nič nové sa nenašlo')
+    xbmcplugin.setContent(HANDLE, 'movies' if kind == 'movie' else 'tvshows')
+    end_dir()
+
+
+def recent_group(kind, title, year):
+    files = recent_groups(kind).get((title, 0 if kind == 'tv' else year), [])
+    add_files(sort_versions(files))
+    xbmcplugin.setContent(HANDLE, 'videos')
+    end_dir()
+
+
+def recent_all():
+    add_files(prepare(recent_files()))
+    xbmcplugin.setContent(HANDLE, 'videos')
+    end_dir()
+
+
+def recent_refresh():
+    save_json('recent_cache.json', {})
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def ws_series_files(q):
+    variants = search_variants(q)
+    seen, out = set(), []
+    for query in query_variants(q):
+        for f in prepare(series_files(query)):
+            if f['ident'] in seen or not matches_title(parser.title_part(f.get('name', '')), variants):
+                continue
+            seen.add(f['ident'])
+            out.append(f)
+    return out
+
+
+def ws_series(q):
+    eps = {}
+    for f in ws_series_files(q):
+        ep = f['meta']['episode']
+        if ep:
+            eps.setdefault(ep, []).append(f)
+    return eps
+
+
+def series(q):
+    eps = ws_series(q)
+    seasons = sorted(set(s for s, _ in eps))
+    if not seasons:
+        # bez čísel dielov – ukážeme aspoň všetky súbory relácie podľa názvu
+        files = sorted(ws_series_files(q), key=lambda f: parser.normalize(f.get('name', '')))
+        if not files:
+            notify('Na Webshare som „%s“ nenašiel' % q)
+        add_files(files)
+        xbmcplugin.setContent(HANDLE, 'videos')
+        xbmcplugin.setPluginCategory(HANDLE, q)
+        end_dir()
+        return
+    if len(seasons) == 1:
+        ws_season(q, seasons[0], eps)
+        return
+    for s in seasons:
+        count = len([1 for (ss, _) in eps if ss == s])
+        add_dir('%d. séria  [COLOR grey](%d %s)[/COLOR]' % (s, count, plural(count, 'diel', 'diely', 'dielov')),
+                {'action': 'ws_season', 'q': q, 's': s}, 'DefaultTVShows.png')
+    xbmcplugin.setPluginCategory(HANDLE, q)
+    end_dir()
+
+
+def ws_season(q, n, eps=None):
+    eps = eps if eps is not None else ws_series(q)
+    for (s, e) in sorted(k for k in eps if k[0] == n):
+        versions = eps[(s, e)]
+        best = max(v['meta']['quality'] for v in versions)
+        langs = sorted(set(l for v in versions for l in v['meta']['langs']))
+        label = 'S%02dE%02d  [COLOR gold]%s[/COLOR]%s  [COLOR grey](%d %s)[/COLOR]' % (
+            s, e, parser.quality_label(best),
+            ('  [COLOR lightskyblue]%s[/COLOR]' % ' '.join(langs)) if langs else '',
+            len(versions), plural(len(versions), 'verzia', 'verzie', 'verzií'))
+        add_dir(label, {'action': 'ws_episode', 'q': q, 's': s, 'e': e}, 'DefaultTVShows.png')
+    xbmcplugin.setContent(HANDLE, 'episodes')
+    xbmcplugin.setPluginCategory(HANDLE, '%s – %d. séria' % (q, n))
+    end_dir()
+
+
+def ws_episode(q, s, e):
+    add_files(sort_versions(ws_series(q).get((s, e), [])))
+    xbmcplugin.setContent(HANDLE, 'videos')
+    end_dir()
+
+
+# ===================================================================== história
+HISTORY_LABELS = {'movie': 'Súbory', 'series': 'Súbory–seriál', 'tmdb_movie': 'Film', 'tmdb_tv': 'Seriál'}
+
+
+def history_target(q, mode, extra=None):
+    if mode == 'chan':
+        e = extra or {}
+        return url(action='chan_search', q=q, nw=e.get('nw', ''), n=e.get('n', ''))
+    if mode == 'prov':
+        e = extra or {}
+        return url(action='prov_search', q=q, kind=e.get('kind', 'tv'), pv=e.get('pv', ''), n=e.get('n', ''))
+    if mode == 'series':
+        return url(action='series', q=q)
+    if mode == 'tmdb_movie':
+        return url(action='tlist', kind='movie', src='search', q=q)
+    if mode == 'tmdb_tv':
+        return url(action='tlist', kind='tv', src='search', q=q)
+    return url(action='results', q=q)
+
+
+def add_history(q, mode, extra=None):
+    entry = dict(extra or {}, q=q, mode=mode)
+    items = [h for h in load_json('history.json', []) if h != entry]
+    items.insert(0, entry)
+    save_json('history.json', items[:HISTORY_MAX])
+
+
+def show_history():
+    items = load_json('history.json', [])
+    if items:
+        add_action('[COLOR red]Vymazať celú históriu[/COLOR]', {'action': 'history_clear'},
+                   'DefaultIconError.png')
+    for idx, h in enumerate(items):
+        kind_label = HISTORY_LABELS.get(h['mode'], '?')
+        if h['mode'] == 'chan':
+            kind_label = '%s' % h.get('n', '')
+        if h['mode'] == 'prov':
+            kind_label = '%s – %s' % (h.get('n', ''), 'seriál' if h.get('kind') == 'tv' else 'film')
+        li = xbmcgui.ListItem(label='[COLOR grey][%s][/COLOR] %s' % (kind_label, h['q']))
+        li.setArt({'icon': 'DefaultAddonsSearch.png', 'thumb': 'DefaultAddonsSearch.png', 'fanart': FANART})
+        li.addContextMenuItems([('Odstrániť z histórie',
+                                 'RunPlugin(%s)' % url(action='history_del', idx=idx))])
+        xbmcplugin.addDirectoryItem(HANDLE, history_target(h['q'], h['mode'], h), li, isFolder=True)
+    end_dir()
+
+
+def history_del(idx):
+    items = load_json('history.json', [])
+    if 0 <= idx < len(items):
+        items.pop(idx)
+        save_json('history.json', items)
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def history_clear():
+    if xbmcgui.Dialog().yesno(NAME, 'Naozaj vymazať celú históriu hľadania?'):
+        save_json('history.json', [])
+        xbmc.executebuiltin('Container.Refresh')
+
+
+# ===================================================================== pokračovať v pozeraní
+def next_ep(tid, s, e):
+    t = get_tmdb()
+    if not t:
+        return None
+    today = datetime.date.today().isoformat()
+    try:
+        for ep in t.get('tv/%s/season/%s' % (tid, s), ttl=12 * 3600).get('episodes', []):
+            if ep.get('episode_number') == e + 1:
+                return (s, e + 1, ep) if (ep.get('air_date') or '9999') <= today else None
+        show = t.get('tv/%s' % tid, ttl=86400)
+        if any(x.get('season_number') == s + 1 for x in show.get('seasons', [])):
+            for ep in t.get('tv/%s/season/%s' % (tid, s + 1), ttl=12 * 3600).get('episodes', []):
+                if ep.get('episode_number') == 1 and (ep.get('air_date') or '9999') <= today:
+                    return s + 1, 1, ep
+    except TMDBError:
+        pass
+    return None
+
+
+def continue_menu():
+    data = WATCH.all()
+    entries = sorted(data.items(), key=lambda kv: kv[1].get('time', 0), reverse=True)
+    shows_done = set()
+    shown = 0
+    for key, e in entries:
+        if shown >= 40:
+            break
+        state, pct = WATCH.state(e)
+        ctx = [('Odstrániť z rozpozeraných', 'RunPlugin(%s)' % url(action='watch_remove', key=key))]
+        art = {'poster': e.get('poster') or '', 'thumb': e.get('poster') or 'DefaultVideo.png',
+               'fanart': e.get('fanart') or FANART}
+        if e.get('k') == 'tv' and e.get('id'):
+            if e['id'] in shows_done:
+                continue
+            shows_done.add(e['id'])
+        base = dict((k, e.get(k) or '') for k in ('k', 'id', 't', 'o', 's', 'e', 'en', 'y', 'rt', 'poster'))
+        if state == 'progress':
+            name = e.get('t') or e.get('title') or '?'
+            if e.get('k') == 'tv':
+                name += '  S%02dE%02d' % (int(e['s']), int(e['e']))
+            left = int(((e.get('total') or 0) - (e.get('pos') or 0)) / 60)
+            label = '[COLOR yellow]▶[/COLOR] %s  [COLOR grey]%d %% · zostáva %d min[/COLOR]' % (name, pct, left)
+            add_playable(label, dict(base, action='play', ident=e.get('ident', ''), fn=e.get('title', '')),
+                         art, {'title': name, 'mediatype': 'video'}, ctx)
+            shown += 1
+        elif state == 'watched' and e.get('k') == 'tv' and e.get('id'):
+            nxt = next_ep(e['id'], int(e['s']), int(e['e']))
+            if not nxt:
+                continue
+            ns, ne, ep = nxt
+            label = '[COLOR lightskyblue]»[/COLOR] %s  –  ďalej S%02dE%02d %s' % (e.get('t', ''), ns, ne, ep.get('name') or '')
+            params = {'action': 'episode_play', 'id': e['id'], 's': ns, 'e': ne, 't': e.get('t', ''),
+                      'o': e.get('o', ''), 'en': ep.get('name') or '', 'rt': ep.get('runtime') or 0}
+            still = tmdb_api.image(ep.get('still_path'), 'w300')
+            add_playable(label, params, dict(art, thumb=still or art['thumb']),
+                         {'title': ep.get('name') or '', 'plot': ep.get('overview') or '',
+                          'tvshowtitle': e.get('t', ''), 'season': ns, 'episode': ne, 'mediatype': 'episode'}, ctx)
+            shown += 1
+    if not shown:
+        notify('Zatiaľ nemáš nič rozpozerané')
+    xbmcplugin.setContent(HANDLE, 'videos')
+    end_dir()
+
+
+def mark(key, watched):
+    if watched:
+        WATCH.update(key, watched=True, pos=0)
+    else:
+        WATCH.remove(key)
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def watch_remove(key):
+    WATCH.remove(key)
+    xbmc.executebuiltin('Container.Refresh')
+
+
+# ===================================================================== časovač vypnutia
+SLEEP_ALARM = 'domacacinema_sleep'
+
+
+def sleep_timer():
+    options = [30, 60, 90, 120]
+    labels = ['Vypnúť o %d minút' % m for m in options] + ['Zrušiť časovač']
+    choice = xbmcgui.Dialog().select('Časovač vypnutia', labels)
+    if choice < 0:
+        return
+    xbmc.executebuiltin('CancelAlarm(%s,true)' % SLEEP_ALARM)
+    win = xbmcgui.Window(10000)
+    if choice == len(options):
+        win.clearProperty('domacacinema.sleep')
+        notify('Časovač zrušený')
+    else:
+        minutes = options[choice]
+        xbmc.executebuiltin('AlarmClock(%s,PlayerControl(Stop),%d,silent)' % (SLEEP_ALARM, minutes))
+        end = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
+        win.setProperty('domacacinema.sleep', end.strftime('%H:%M'))
+        notify('Prehrávanie sa zastaví o %d minút (%s)' % (minutes, end.strftime('%H:%M')))
+    xbmc.executebuiltin('Container.Refresh')
+
+
+# ===================================================================== prehrávanie: klávesy, cache, rýchlosť
+KEYMAP_FILE = 'special://userdata/keymaps/wscinema.xml'
+KEYMAP = '''<?xml version="1.0" encoding="UTF-8"?>
+<!-- Domáca Cinema: tlačidlo Späť počas videa video zastaví (vypneš v nastaveniach addonu) -->
+<keymap>
+  <FullscreenVideo>
+    <keyboard>
+      <backspace>Stop</backspace>
+      <escape>Stop</escape>
+      <browser_back>Stop</browser_back>
+    </keyboard>
+    <remote>
+      <back>Stop</back>
+    </remote>
+  </FullscreenVideo>
+</keymap>
+'''
+
+
+def ensure_keymap():
+    want = setting('back_stops') != 'false'
+    path = xbmcvfs.translatePath(KEYMAP_FILE)
+    exists = xbmcvfs.exists(path)
+    try:
+        if want and not exists:
+            folder = os.path.dirname(path)
+            if not xbmcvfs.exists(folder + os.sep):
+                xbmcvfs.mkdirs(folder)
+            with open(path, 'w', encoding='utf-8') as fh:
+                fh.write(KEYMAP)
+            xbmc.executebuiltin('Action(reloadkeymaps)')
+            log('Nainštalované klávesy: Späť zastaví video')
+        elif not want and exists:
+            xbmcvfs.delete(path)
+            xbmc.executebuiltin('Action(reloadkeymaps)')
+    except (IOError, OSError) as exc:
+        log('Klávesy sa nepodarilo nastaviť: %s' % exc)
+
+
+def kodi_major():
+    try:
+        return int(xbmc.getInfoLabel('System.BuildVersion').split('.')[0])
+    except ValueError:
+        return 19
+
+
+def cache_optimize():
+    android = xbmc.getCondVisibility('System.Platform.Android')
+    mem_mb = 150 if android else 512
+    path = xbmcvfs.translatePath('special://userdata/advancedsettings.xml')
+    import xml.etree.ElementTree as ET
+    root = None
+    if xbmcvfs.exists(path):
+        try:
+            root = ET.parse(path).getroot()
+        except ET.ParseError:
+            root = None
+    if root is None:
+        root = ET.Element('advancedsettings', {'version': '1.0'})
+    cache = root.find('cache')
+    if cache is None:
+        cache = ET.SubElement(root, 'cache')
+    for tag, value in (('buffermode', '1'), ('memorysize', str(mem_mb * 1024 * 1024)), ('readfactor', '20')):
+        el = cache.find(tag)
+        if el is None:
+            el = ET.SubElement(cache, tag)
+        el.text = value
+    ET.ElementTree(root).write(path, encoding='utf-8', xml_declaration=True)
+    if kodi_major() >= 21:
+        for sid, value in (('filecache.buffermode', 1), ('filecache.memorysize', mem_mb),
+                           ('filecache.readfactor', 2000)):
+            xbmc.executeJSONRPC(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'Settings.SetSettingValue',
+                                            'params': {'setting': sid, 'value': value}}))
+    log('Cache nastavená: %d MB, readfactor 20' % mem_mb)
+    xbmcgui.Dialog().ok(NAME, 'Vyrovnávacia pamäť nastavená: %d MB, rýchle načítanie dopredu.\n'
+                              'Aby sa zmena prejavila, [B]reštartuj Kodi[/B].' % mem_mb)
+
+
+def speed_test():
+    """Zmeria reálnu rýchlosť sťahovania z Webshare (jedno spojenie, ako pri prehrávaní)."""
+    client = get_client()
+    if not client.has_credentials():
+        notify('Najprv zadaj meno a heslo k Webshare', True)
+        return
+    _, files = client.search('1080p', sort='largest', limit=20)
+    big = [f for f in files if int(f.get('size') or 0) > 2 * 1024 ** 3 and f.get('password') != '1']
+    if not big:
+        notify('Nenašiel som testovací súbor', True)
+        return
+    link = client.file_link(big[0]['ident'])
+    progress = xbmcgui.DialogProgress()
+    progress.create('Test rýchlosti', 'Meriam rýchlosť z Webshare…')
+    done, started = 0, time.time()
+    try:
+        req = urllib.request.Request(link, headers={'User-Agent': 'Mozilla/5.0 (Kodi; Domaca Cinema)'})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            while time.time() - started < 12 and done < 400 * 1024 * 1024:
+                chunk = resp.read(256 * 1024)
+                if not chunk or progress.iscanceled():
+                    break
+                done += len(chunk)
+                el = max(0.1, time.time() - started)
+                progress.update(int(100 * el / 12), 'Meriam… %.0f Mbit/s' % (done * 8 / el / 1e6))
+    finally:
+        progress.close()
+    mbps = done * 8 / max(0.1, time.time() - started) / 1e6
+    ADDON.setSetting('speed_mbps', '%.0f' % mbps)
+    usable = mbps * 0.75
+    if usable >= 80:
+        verdict = 'Zvládneš aj 4K a najväčšie súbory.'
+    elif usable >= 30:
+        verdict = 'Zvládneš 1080p aj väčšinu 4K verzií.'
+    elif usable >= 12:
+        verdict = 'Zvládneš 1080p, pri 4K vyberiem menšie verzie.'
+    else:
+        verdict = 'Pomalšie pripojenie – budem uprednostňovať menšie verzie (720p / menšie 1080p).'
+    xbmcgui.Dialog().ok('Test rýchlosti',
+                        'Rýchlosť z Webshare: [B]%.0f Mbit/s[/B]\n%s\n'
+                        'Limit pre výber verzií: ≈ %.0f Mbit/s (verzie nad limitom budú červené a dole).'
+                        % (mbps, verdict, usable))
+
+
+# ===================================================================== sťahovanie
+def safe_name(text):
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '', text or '').strip().rstrip('.')
+    return re.sub(r'\s+', ' ', text)[:120] or 'bez nazvu'
+
+
+def download_root():
+    path = setting('download_dir').strip()
+    if path:
+        return xbmcvfs.translatePath(path)
+    if xbmc.getCondVisibility('System.Platform.Android'):
+        return '/storage/emulated/0/Movies/Kodi'
+    return os.path.join(os.path.expanduser('~'), 'Videos', 'Kodi')
+
+
+def download_target(p, filename):
+    ext = os.path.splitext(filename)[1].lower() or '.mkv'
+    root = download_root()
+    k = p.get('k', 'raw')
+    if k == 'tv':
+        show_dir = safe_name(p.get('t'))
+        s, e = int(p.get('s', 0)), int(p.get('e', 0))
+        name = '%s S%02dE%02d' % (show_dir, s, e)
+        if p.get('en'):
+            name += ' - ' + safe_name(p['en'])
+        return os.path.join(root, 'Seriály', show_dir, 'Séria %02d' % s, safe_name(name) + ext)
+    if k == 'movie':
+        name = safe_name(p.get('t')) + (' (%s)' % p['y'] if p.get('y') and p['y'] != '0' else '')
+        return os.path.join(root, 'Filmy', name, name + ext)
+    return os.path.join(root, 'Ostatné', safe_name(filename))
+
+
+def write_file(path, link, title):
+    folder = os.path.dirname(path)
+    if not xbmcvfs.exists(folder + os.sep):
+        xbmcvfs.mkdirs(folder)
+    tmp = path + '.part'
+    req = urllib.request.Request(link, headers={'User-Agent': 'Mozilla/5.0 (Kodi; Domaca Cinema)'})
+    monitor = xbmc.Monitor()
+    bar = xbmcgui.DialogProgressBG()
+    bar.create('Sťahujem', title)
+    done, started, last = 0, time.time(), 0
+    ok = False
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            total = int(resp.headers.get('Content-Length') or 0)
+            out = xbmcvfs.File(tmp, 'wb')
+            try:
+                while True:
+                    if monitor.abortRequested():
+                        raise IOError('Kodi sa vypína')
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(bytearray(chunk))
+                    done += len(chunk)
+                    now = time.time()
+                    if now - last > 1:
+                        last = now
+                        speed = done / max(1, now - started) / 1048576.0
+                        pct = int(100 * done / total) if total else 0
+                        bar.update(pct, 'Sťahujem %d %%' % pct,
+                                   '%s · %s / %s · %.1f MB/s' % (title, parser.human_size(done),
+                                                                 parser.human_size(total), speed))
+            finally:
+                out.close()
+        if xbmcvfs.exists(path):
+            xbmcvfs.delete(path)
+        ok = xbmcvfs.rename(tmp, path) or xbmcvfs.copy(tmp, path)
+        if ok and xbmcvfs.exists(tmp):
+            xbmcvfs.delete(tmp)
+    finally:
+        bar.close()
+        if not ok and xbmcvfs.exists(tmp):
+            xbmcvfs.delete(tmp)
+    return ok
+
+
+def download(p):
+    ident = p['ident']
+    filename = p.get('fn') or ident
+    target = download_target(p, filename)
+    if xbmcvfs.exists(target):
+        if not xbmcgui.Dialog().yesno(NAME, 'Súbor už existuje:\n%s\n\nStiahnuť znova?' % target):
+            return
+    client = get_client()
+    if not client.has_credentials():
+        notify('Na sťahovanie zadaj meno a heslo k Webshare', True)
+        return
+    link = client.file_link(ident, download=True)
+    title = os.path.basename(target)
+    notify('Sťahovanie začalo: %s' % title)
+    log('Sťahujem %s -> %s' % (filename, target))
+    if write_file(target, link, title):
+        notify('Stiahnuté: %s' % title)
+        log('Hotovo: %s' % target)
+    else:
+        notify('Sťahovanie zlyhalo: %s' % title, True)
+
+
+def download_best(p):
+    if p.get('k') == 'tv':
+        versions = episode_versions(p.get('t', ''), p.get('o', ''), int(p['s']), int(p['e']), p.get('id'))
+    else:
+        versions = movie_versions(p.get('t', ''), p.get('o', ''), int(p.get('y') or 0), p.get('id'))
+    if not versions:
+        notify('Na Webshare som to nenašiel', True)
+        return
+    best = versions[0]
+    download(dict(p, ident=best['ident'], fn=best.get('name', '')))
+
+
+# ===================================================================== účet, nastavenia
+def account():
+    client = get_client()
+    if not client.has_credentials():
+        notify('Najprv zadaj meno a heslo v nastaveniach', True)
+        ADDON.openSettings()
+        return
+    data = client.user_data()
+    vip = data.get('vip') == '1'
+    cache = load_json('vip_cache.json', {})
+    cache['status'] = vip_from_data(data, setting('username').strip())
+    save_json('vip_cache.json', cache)
+    lines = [
+        'Používateľ: [B]%s[/B]' % (data.get('username') or client.username),
+        'VIP: %s' % ('[COLOR lime]áno[/COLOR]' if vip else '[COLOR red]nie[/COLOR] (prehrávanie bude pomalé)'),
+    ]
+    if data.get('vip_days'):
+        lines.append('Zostáva dní VIP: %s' % data['vip_days'])
+    if data.get('vip_until'):
+        lines.append('VIP do: %s' % data['vip_until'])
+    xbmcgui.Dialog().ok('Môj účet Webshare', '\n'.join(lines))
+
+
+def clear_cache():
+    removed = 0
+    t = get_tmdb()
+    if t:
+        removed = t.clear_cache()
+    for name in ('series_cache.json', 'az_pages.json', 'recent_cache.json', 'versions_cache.json', 'vip_cache.json',
+                 'avail_cache.json'):
+        try:
+            os.remove(profile_file(name))
+        except OSError:
+            pass
+    notify('Cache vymazaná (%d položiek)' % removed)
+
+
+# ===================================================================== router
+ACTIONS_ONLY = ('sleep_timer', 'cz_add', 'cz_del', 'noop', 'mark', 'watch_remove', 'speed_test', 'cache_optimize', 'download', 'download_best', 'recent_refresh', 'search', 'account', 'settings', 'history_del', 'history_clear', 'clear_cache')
+
+
+def router():
+    a = PARAMS.get('action', '')
+    p = PARAMS
+    if not a:
+        ensure_keymap()
+    try:
+        if a == 'movies':
+            movies_menu()
+        elif a == 'tvshows':
+            tvshows_menu()
+        elif a == 'providers':
+            providers_menu(p.get('rg', 'CZ'))
+        elif a == 'provider':
+            provider_menu(p.get('pv', ''), p.get('n', ''))
+        elif a == 'provider_kind':
+            provider_kind_menu(p.get('pv', ''), p.get('n', ''), p.get('kind', 'tv'))
+        elif a == 'cz_shows':
+            cz_shows()
+        elif a == 'cz_add':
+            cz_add()
+        elif a == 'cz_del':
+            cz_del(p.get('n', ''))
+        elif a == 'channels':
+            channels_menu()
+        elif a == 'channel':
+            channel_menu(p.get('nw', ''), p.get('n', ''))
+        elif a == 'chan_all':
+            chan_all(p.get('nw', ''))
+        elif a == 'chan_search':
+            chan_search(p.get('q', ''), p.get('nw', ''), p.get('n', ''))
+        elif a == 'chan_check':
+            chan_check(p.get('nw', ''))
+        elif a == 'prov_search':
+            prov_search(p.get('q', ''), p.get('kind', 'tv'), p.get('pv', ''), p.get('n', ''))
+        elif a == 'prov_all':
+            provider_all(p.get('kind', 'tv'), p.get('pv', ''))
+        elif a == 'ws_menu':
+            ws_menu()
+        elif a == 'tlist':
+            tlist(p['kind'], p['src'], int(p.get('page', 1)))
+        elif a == 'genres':
+            genres_menu(p['kind'])
+        elif a == 'years':
+            years_menu()
+        elif a == 'az_menu':
+            az_menu(p['kind'])
+        elif a == 'az':
+            az_list(p['kind'], p['l'], int(p.get('page', 0)))
+        elif a == 'movie':
+            movie(p['id'], p.get('t', ''), p.get('o', ''), int(p.get('y') or 0))
+        elif a == 'movie_play':
+            movie_play(p.get('t', ''), p.get('o', ''), int(p.get('y') or 0), p.get('id'))
+        elif a == 'show_ws':
+            show_available(p['id'], p.get('t', ''), p.get('o', ''))
+        elif a == 'noop':
+            pass
+        elif a == 'show':
+            show(p['id'], p.get('t', ''), p.get('o', ''))
+        elif a == 'season':
+            season(p['id'], int(p['s']), p.get('t', ''), p.get('o', ''))
+        elif a == 'episode':
+            episode(p.get('t', ''), p.get('o', ''), int(p['s']), int(p['e']), p.get('id'))
+        elif a == 'episode_play':
+            episode_play(p.get('t', ''), p.get('o', ''), int(p['s']), int(p['e']), p.get('id'))
+        elif a == 'search':
+            search(p.get('mode', 'movie'))
+        elif a == 'results':
+            results(p.get('q', ''), int(p.get('page', 0)))
+        elif a == 'group':
+            group(p.get('q', ''), p.get('id', 'other'))
+        elif a == 'recent_menu':
+            recent_menu()
+        elif a == 'recent':
+            recent(p.get('kind', 'movie'))
+        elif a == 'recent_group':
+            recent_group(p.get('kind', 'movie'), p.get('t', ''), int(p.get('y') or 0))
+        elif a == 'recent_all':
+            recent_all()
+        elif a == 'recent_refresh':
+            recent_refresh()
+        elif a == 'series':
+            series(p.get('q', ''))
+        elif a == 'ws_season':
+            ws_season(p.get('q', ''), int(p['s']))
+        elif a == 'ws_episode':
+            ws_episode(p.get('q', ''), int(p['s']), int(p['e']))
+        elif a == 'play':
+            resolve(p['ident'])
+        elif a == 'history':
+            show_history()
+        elif a == 'history_del':
+            history_del(int(p.get('idx', -1)))
+        elif a == 'history_clear':
+            history_clear()
+        elif a == 'account':
+            account()
+        elif a == 'settings':
+            ADDON.openSettings()
+        elif a == 'download':
+            download(p)
+        elif a == 'download_best':
+            download_best(p)
+        elif a == 'continue':
+            continue_menu()
+        elif a == 'mark':
+            mark(p.get('key', ''), p.get('w') == '1')
+        elif a == 'watch_remove':
+            watch_remove(p.get('key', ''))
+        elif a == 'sleep_timer':
+            sleep_timer()
+        elif a == 'speed_test':
+            speed_test()
+        elif a == 'cache_optimize':
+            cache_optimize()
+        elif a == 'clear_cache':
+            clear_cache()
+        else:
+            root()
+    except WebshareError as exc:
+        log('Webshare chyba %s: %s' % (exc.code, exc))
+        notify('Webshare: %s' % exc, True)
+        fail(a)
+    except TMDBError as exc:
+        log('TMDB chyba: %s' % exc)
+        notify(str(exc), True)
+        fail(a)
+    except (URLError, OSError) as exc:
+        log('Chyba pripojenia: %s' % exc)
+        notify('Chyba pripojenia', True)
+        fail(a)
+    except Exception as exc:  # aby addon nespadol celý – chyba ide do logu aj na obrazovku
+        import traceback
+        log('Neočakávaná chyba v akcii %s: %s\n%s' % (a or 'menu', exc, traceback.format_exc()))
+        notify('Chyba: %s: %s' % (type(exc).__name__, str(exc)[:80]), True)
+        fail(a)
+
+
+def fail(action):
+    if HANDLE < 0 or action in ACTIONS_ONLY:
+        return
+    if action in ('play', 'movie_play', 'episode_play'):
+        xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+    else:
+        end_dir(False)
+
+
+if __name__ == '__main__':
+    router()
