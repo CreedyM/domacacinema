@@ -45,6 +45,9 @@ def main():
     with open(os.path.join(OUT, 'addons.xml.md5'), 'w') as fh:
         fh.write(hashlib.md5(addons_xml.encode('utf-8')).hexdigest())
     print('addons.xml + md5 hotové')
+    # kópia ZIPu repozitára do koreňa – pre inštaláciu z webu (GitHub Pages, Kodi „Pridať zdroj“)
+    rv, _ = version_of(os.path.join(ROOT, 'repository.domacacinema'))
+    shutil.copy(os.path.join(OUT, 'zips', 'repository.domacacinema', 'repository.domacacinema-%s.zip' % rv), ROOT)
 
 
 if __name__ == '__main__':
