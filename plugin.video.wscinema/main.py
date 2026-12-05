@@ -853,6 +853,8 @@ def root():
     if load_json('follow.json', {}):
         add_dir('Sledované seriály (kalendár)', {'action': 'followed'}, 'DefaultTVShows.png')
     add_dir('[B]Seriály[/B]', {'action': 'tvshows'}, 'DefaultTVShows.png')
+    add_dir('[B]České a slovenské filmy[/B]  [COLOR grey]klasika, novinky, rozprávky[/COLOR]',
+            {'action': 'czsk'}, 'DefaultMovies.png')
     add_dir('[B]Podľa služby[/B]  [COLOR grey]Netflix, Apple TV+, Disney+, HBO Max…[/COLOR]',
             {'action': 'providers'}, 'DefaultStudios.png')
     add_dir('[B]TV kanály[/B]  [COLOR grey]Crime + Investigation, ID, Discovery, Nat Geo…[/COLOR]',
@@ -900,7 +902,40 @@ def providers_menu(region='CZ'):
 def provider_menu(pid, name):
     add_dir('Seriály', {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv'}, 'DefaultTVShows.png')
     add_dir('Filmy', {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie'}, 'DefaultMovies.png')
+    add_dir('Rozprávky', {'action': 'provider_kids', 'pv': pid, 'n': name}, 'DefaultAddonGame.png')
     xbmcplugin.setPluginCategory(HANDLE, name)
+    end_dir(cache=True)
+
+
+def provider_kids_menu(pid, name):
+    add_dir('Rozprávkové filmy', {'action': 'tlist', 'kind': 'movie', 'src': 'prov_kids', 'pv': pid},
+            'DefaultMovies.png')
+    add_dir('Rozprávkové seriály', {'action': 'tlist', 'kind': 'tv', 'src': 'prov_kids', 'pv': pid},
+            'DefaultTVShows.png')
+    xbmcplugin.setPluginCategory(HANDLE, '%s – Rozprávky' % name)
+    end_dir(cache=True)
+
+
+# ---------------------------------------------------------------- české a slovenské filmy
+def czsk_menu():
+    icon = 'DefaultMovies.png'
+    add_dir('Populárne', {'action': 'tlist', 'kind': 'movie', 'src': 'cz_pop'}, icon)
+    add_dir('Najlepšie hodnotené', {'action': 'tlist', 'kind': 'movie', 'src': 'cz_top'}, icon)
+    add_dir('Novinky', {'action': 'tlist', 'kind': 'movie', 'src': 'cz_new'}, 'DefaultRecentlyAddedMovies.png')
+    add_dir('Klasika (do roku 1990)', {'action': 'tlist', 'kind': 'movie', 'src': 'cz_classic'}, icon)
+    add_dir('Podľa desaťročí', {'action': 'czsk_decades'}, 'DefaultYear.png')
+    add_dir('[B]České a slovenské rozprávky[/B]', {'action': 'tlist', 'kind': 'movie', 'src': 'cz_kids'},
+            'DefaultAddonGame.png')
+    xbmcplugin.setPluginCategory(HANDLE, 'České a slovenské filmy')
+    end_dir(cache=True)
+
+
+def czsk_decades():
+    start = datetime.date.today().year // 10 * 10
+    for d in range(start, 1929, -10):
+        add_dir('%d. roky' % (d % 100) if d < 2000 else '%d – %d' % (d, d + 9),
+                {'action': 'tlist', 'kind': 'movie', 'src': 'cz_dec', 'yf': d}, 'DefaultYear.png')
+    xbmcplugin.setPluginCategory(HANDLE, 'České a slovenské filmy – desaťročia')
     end_dir(cache=True)
 
 
@@ -1720,6 +1755,13 @@ LIST_SOURCES = {
         'prov_pop': ('discover/movie', {}),
         'prov_new': ('discover/movie', {}),
         'prov_top': ('discover/movie', {}),
+        'prov_kids': ('discover/movie', {}),
+        'cz_pop': ('discover/movie', {}),
+        'cz_top': ('discover/movie', {}),
+        'cz_new': ('discover/movie', {}),
+        'cz_classic': ('discover/movie', {}),
+        'cz_dec': ('discover/movie', {}),
+        'cz_kids': ('discover/movie', {}),
     },
     'tv': {
         'trending': ('trending/tv/week', {}),
@@ -1732,6 +1774,7 @@ LIST_SOURCES = {
         'prov_pop': ('discover/tv', {}),
         'prov_new': ('discover/tv', {}),
         'prov_top': ('discover/tv', {}),
+        'prov_kids': ('discover/tv', {}),
         'net_pop': ('discover/tv', {}),
         'net_new': ('discover/tv', {}),
         'net_top': ('discover/tv', {}),
@@ -1805,12 +1848,39 @@ def source_request(kind, src):
                   'with_watch_monetization_types': mt})
         if src == 'prov_pop':
             p['sort_by'] = 'popularity.desc'
+        elif src == 'prov_kids':
+            p.update(KIDS_FILTER[kind])
         elif src == 'prov_new':
             p.update({'sort_by': date_key + '.desc', date_key + '.lte': today, 'vote_count.gte': 5})
         else:
             p.update({'sort_by': 'vote_average.desc',
                       'vote_count.gte': 200 if kind == 'movie' else 100})
+    if src.startswith('cz_'):
+        today = datetime.date.today()
+        p.update({'with_original_language': 'cs|sk', 'sort_by': 'popularity.desc', 'vote_count.gte': 5})
+        if src == 'cz_top':
+            p.update({'sort_by': 'vote_average.desc', 'vote_count.gte': 100})
+        elif src == 'cz_new':
+            p.update({'primary_release_date.gte': (today - datetime.timedelta(days=730)).isoformat(),
+                      'primary_release_date.lte': today.isoformat(), 'vote_count.gte': 1})
+        elif src == 'cz_classic':
+            p.update({'primary_release_date.lte': '1990-12-31', 'sort_by': 'vote_count.desc'})
+        elif src == 'cz_dec':
+            d = int(PARAMS.get('yf') or 1980)
+            p.update({'primary_release_date.gte': '%d-01-01' % d, 'primary_release_date.lte': '%d-12-31' % (d + 9),
+                      'sort_by': 'vote_count.desc'})
+        elif src == 'cz_kids':
+            p.update({'with_genres': '10751|14', 'without_genres': '27,53,80'})
     return path, p
+
+
+# rozprávky: rodinné filmy; detské a rodinné seriály (bez horrorov a krimi)
+KIDS_FILTER = {
+    'movie': {'sort_by': 'popularity.desc', 'with_genres': '10751', 'without_genres': '27,53,80',
+              'vote_count.gte': 10},
+    'tv': {'sort_by': 'popularity.desc', 'with_genres': '10762|10751', 'without_genres': '80,9648',
+           'vote_count.gte': 3},
+}
 
 
 def genre_map(t, kind):
@@ -3010,6 +3080,12 @@ def router():
             providers_menu(p.get('rg', 'CZ'))
         elif a == 'provider':
             provider_menu(p.get('pv', ''), p.get('n', ''))
+        elif a == 'provider_kids':
+            provider_kids_menu(p.get('pv', ''), p.get('n', ''))
+        elif a == 'czsk':
+            czsk_menu()
+        elif a == 'czsk_decades':
+            czsk_decades()
         elif a == 'provider_kind':
             provider_kind_menu(p.get('pv', ''), p.get('n', ''), p.get('kind', 'tv'))
         elif a == 'cz_shows':

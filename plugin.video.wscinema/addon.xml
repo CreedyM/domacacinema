@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.wscinema" name="Domáca Cinema" version="2.0.0" provider-name="Domáca Cinema">
+<addon id="plugin.video.wscinema" name="Domáca Cinema" version="2.1.0" provider-name="Domáca Cinema">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
     </requires>
@@ -15,7 +15,8 @@
         <disclaimer lang="sk_SK">Addon je len klient k tvojmu účtu Webshare. Púšťaj iba obsah, na ktorý máš práva.</disclaimer>
         <platform>all</platform>
         <license>GPL-3.0-or-later</license>
-        <news>2.0.0 – Môj zoznam, Sledované seriály s kalendárom a upozornením na nový diel, Podobné a Odporúčané, Herci a tvorcovia, Ságy, Prekvap ma, Filter, Trailery.
+        <news>2.1.0 – České a slovenské filmy (populárne, najlepšie, novinky, klasika, desaťročia, rozprávky); sekcia Rozprávky v každej službe.
+2.0.0 – Môj zoznam, Sledované seriály s kalendárom a upozornením na nový diel, Podobné a Odporúčané, Herci a tvorcovia, Ságy, Prekvap ma, Filter, Trailery.
 1.9.4 – stály identifikátor zariadenia pre Webshare (po aktualizácii/preinštalovaní sa neráta ako nové zariadenie).
 1.9.3 – limit Webshare účtu (priveľa prehrávaní/zariadení) sa hlási jasne a neskúšajú sa zbytočne ďalšie verzie.
 1.9.2 – inštalácia a aktualizácie z repozitára Domáca Cinema (GitHub); TMDB kľúč sa zadáva v nastaveniach.

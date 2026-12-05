@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Domáca Cinema: tlačidlo Späť počas videa video zastaví (vypneš v nastaveniach addonu) -->
+<keymap>
+  <FullscreenVideo>
+    <keyboard>
+      <backspace>Stop</backspace>
+      <escape>Stop</escape>
+      <browser_back>Stop</browser_back>
+    </keyboard>
+    <remote>
+      <back>Stop</back>
+    </remote>
+  </FullscreenVideo>
+</keymap>
