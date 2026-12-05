@@ -849,6 +849,9 @@ def root():
         add_dir('[B][COLOR yellow]Pokračovať v pozeraní[/COLOR][/B]', {'action': 'continue'},
                 'DefaultInProgressShows.png')
     add_dir('[B]Filmy[/B]', {'action': 'movies'}, 'DefaultMovies.png')
+    add_dir('Môj zoznam', {'action': 'mylist'}, 'DefaultPlaylist.png')
+    if load_json('follow.json', {}):
+        add_dir('Sledované seriály (kalendár)', {'action': 'followed'}, 'DefaultTVShows.png')
     add_dir('[B]Seriály[/B]', {'action': 'tvshows'}, 'DefaultTVShows.png')
     add_dir('[B]Podľa služby[/B]  [COLOR grey]Netflix, Apple TV+, Disney+, HBO Max…[/COLOR]',
             {'action': 'providers'}, 'DefaultStudios.png')
@@ -1259,6 +1262,407 @@ def cz_del(name):
     xbmc.executebuiltin('Container.Refresh')
 
 
+# ===================================================================== Môj zoznam, sledované
+def tmdb_details(kind, tid):
+    t = get_tmdb()
+    if not t:
+        return None
+    try:
+        return t.get('%s/%s' % (kind, tid), ttl=86400)
+    except TMDBError:
+        return None
+
+
+def slim(kind, d):
+    keep = ('id', 'title', 'name', 'original_title', 'original_name', 'release_date', 'first_air_date',
+            'poster_path', 'backdrop_path', 'vote_average', 'vote_count', 'overview')
+    r = dict((k, d.get(k)) for k in keep if d.get(k) is not None)
+    r['genre_ids'] = [g['id'] for g in d.get('genres', [])] or d.get('genre_ids', [])
+    return r
+
+
+def mylist_add(kind, tid):
+    d = tmdb_details(kind, tid)
+    if not d:
+        notify('Titul sa nepodarilo načítať', True)
+        return
+    data = load_json('mylist.json', {})
+    data.setdefault(kind, {})[str(tid)] = dict(slim(kind, d), added=time.time())
+    save_json('mylist.json', data)
+    notify('Pridané do Môjho zoznamu: %s' % tmdb_title(kind, d)[0])
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def mylist_del(kind, tid):
+    data = load_json('mylist.json', {})
+    data.get(kind, {}).pop(str(tid), None)
+    save_json('mylist.json', data)
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def mylist():
+    t = get_tmdb()
+    genres = {}
+    data = load_json('mylist.json', {})
+    items = [(k, r) for k in ('movie', 'tv') for r in data.get(k, {}).values()]
+    items.sort(key=lambda x: -x[1].get('added', 0))
+    for kind, r in items:
+        if kind not in genres:
+            genres[kind] = genre_map(t, kind) if t else {}
+        add_tmdb_item(kind, r, genres[kind], suffix='  [COLOR grey](%s)[/COLOR]' % ('film' if kind == 'movie' else 'seriál'))
+    if not items:
+        notify('Môj zoznam je prázdny – pridáš cez kontextové menu pri filme či seriáli')
+    xbmcplugin.setContent(HANDLE, 'movies')
+    end_dir()
+
+
+def follow(tid):
+    d = tmdb_details('tv', tid)
+    if not d:
+        notify('Seriál sa nepodarilo načítať', True)
+        return
+    data = load_json('follow.json', {})
+    last = d.get('last_episode_to_air') or {}
+    data[str(tid)] = {'t': d.get('name') or d.get('original_name') or '', 'o': d.get('original_name') or '',
+                      'poster': d.get('poster_path') or '', 'added': time.time(),
+                      'notified': [last.get('season_number'), last.get('episode_number')]}
+    save_json('follow.json', data)
+    notify('Sledujem: %s – dám vedieť, keď bude nový diel na Webshare' % data[str(tid)]['t'])
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def unfollow(tid):
+    data = load_json('follow.json', {})
+    data.pop(str(tid), None)
+    save_json('follow.json', data)
+    xbmc.executebuiltin('Container.Refresh')
+
+
+def fmt_day(iso):
+    try:
+        d = parse_date(iso)
+        return '%d. %d.' % (d.day, d.month) + ('' if d.year == datetime.date.today().year else ' %d' % d.year)
+    except ValueError:
+        return iso or ''
+
+
+def followed():
+    """Sledované seriály ako kalendár: najprv tie, ktorým čoskoro vyjde diel."""
+    data = load_json('follow.json', {})
+    rows = []
+    for tid, f in data.items():
+        d = tmdb_details('tv', tid) or {}
+        nxt = d.get('next_episode_to_air') or {}
+        last = d.get('last_episode_to_air') or {}
+        rows.append((nxt.get('air_date') or '9999', tid, f, d, nxt, last))
+    rows.sort(key=lambda x: (x[0], x[2].get('t', '')))
+    for when, tid, f, d, nxt, last in rows:
+        title = d.get('name') or f.get('t', '')
+        if nxt:
+            info_txt = '[COLOR yellow]ďalší diel S%02dE%02d · %s[/COLOR]' % (
+                nxt.get('season_number', 0), nxt.get('episode_number', 0), fmt_day(nxt.get('air_date')))
+        elif d.get('status') in ('Ended', 'Canceled'):
+            info_txt = '[COLOR grey]ukončený seriál[/COLOR]'
+        else:
+            info_txt = '[COLOR grey]termín ďalšieho dielu zatiaľ nie je[/COLOR]'
+        if last:
+            info_txt += '  [COLOR grey]· posledný S%02dE%02d (%s)[/COLOR]' % (
+                last.get('season_number', 0), last.get('episode_number', 0), fmt_day(last.get('air_date')))
+        poster = tmdb_api.image(d.get('poster_path') or f.get('poster'))
+        add_dir('%s   %s' % (title, info_txt), {'action': 'show', 'id': tid, 't': title, 'o': d.get('original_name') or f.get('o', '')},
+                art={'poster': poster, 'thumb': poster or 'DefaultTVShows.png',
+                     'fanart': tmdb_api.image(d.get('backdrop_path'), 'w1280') or FANART},
+                info={'title': title, 'plot': d.get('overview') or '', 'mediatype': 'tvshow'},
+                context=[('Prestať sledovať seriál', 'RunPlugin(%s)' % url(action='unfollow', id=tid))])
+    if not rows:
+        notify('Zatiaľ nič nesleduješ – pri seriáli daj v kontextovom menu „Sledovať seriál“')
+    xbmcplugin.setContent(HANDLE, 'tvshows')
+    end_dir()
+
+
+# ===================================================================== podobné, odporúčané, herci, ságy
+def show_results(results, default_kind=None, title=''):
+    t = get_tmdb()
+    genres = {}
+    shown = 0
+    for r in results:
+        kind = r.get('media_type') or default_kind
+        if kind not in ('movie', 'tv') or not r.get('id'):
+            continue
+        if kind not in genres:
+            genres[kind] = genre_map(t, kind) if t else {}
+        add_tmdb_item(kind, r, genres[kind])
+        shown += 1
+    if not shown:
+        notify('Nič sa nenašlo')
+    if title:
+        xbmcplugin.setPluginCategory(HANDLE, title)
+    xbmcplugin.setContent(HANDLE, 'movies' if default_kind != 'tv' else 'tvshows')
+    end_dir()
+
+
+def similar(kind, tid):
+    t = need_tmdb()
+    if not t:
+        return
+    res = t.get('%s/%s/recommendations' % (kind, tid), ttl=86400).get('results', [])
+    if len(res) < 5:
+        res += [r for r in t.get('%s/%s/similar' % (kind, tid), ttl=86400).get('results', [])
+                if r.get('id') not in set(x.get('id') for x in res)]
+    d = tmdb_details(kind, tid) or {}
+    show_results(res, kind, 'Podobné: %s' % tmdb_title(kind, d)[0] if d else 'Podobné')
+
+
+def recommended(kind):
+    """Odporúčané podľa pozretých titulov a Môjho zoznamu (bez už videných)."""
+    t = need_tmdb()
+    if not t:
+        return
+    seeds = []
+    entries = sorted(WATCH.all().items(), key=lambda kv: -kv[1].get('time', 0))
+    for key, e in entries:
+        if kind == 'movie' and key.startswith('m:'):
+            seeds.append(key[2:])
+        elif kind == 'tv' and key.startswith('e:') and e.get('id') not in seeds:
+            seeds.append(str(e.get('id')))
+    seeds += [tid for tid in load_json('mylist.json', {}).get(kind, {}) if tid not in seeds]
+    seeds = seeds[:8]
+    if not seeds:
+        notify('Najprv si niečo pozri alebo pridaj do Môjho zoznamu', True)
+        end_dir()
+        return
+    seen_ids = set(str(s) for s in seeds)
+    score, items = {}, {}
+    for sid in seeds:
+        try:
+            for i, r in enumerate(t.get('%s/%s/recommendations' % (kind, sid), ttl=86400).get('results', [])[:20]):
+                rid = str(r.get('id'))
+                if rid in seen_ids or (kind == 'movie' and WATCH.state('m:' + rid)[0] == 'watched'):
+                    continue
+                score[rid] = score.get(rid, 0) + (20 - i) + (r.get('vote_average') or 0)
+                items[rid] = r
+        except TMDBError:
+            continue
+    best = sorted(items.values(), key=lambda r: -score[str(r['id'])])[:40]
+    show_results(best, kind, 'Odporúčané pre teba')
+
+
+def credits(kind, tid):
+    t = need_tmdb()
+    if not t:
+        return
+    path = '%s/%s/%s' % (kind, tid, 'credits' if kind == 'movie' else 'aggregate_credits')
+    c = t.get(path, ttl=7 * 86400)
+    people = []
+    for p in c.get('crew', []):
+        if p.get('job') in ('Director', 'Creator') or 'Director' in [j.get('job') for j in p.get('jobs', [])]:
+            people.append((p, 'réžia'))
+    if kind == 'tv':
+        for p in (tmdb_details('tv', tid) or {}).get('created_by', []):
+            people.append((p, 'tvorca'))
+    for p in c.get('cast', [])[:25]:
+        role = p.get('character') or ', '.join(r.get('character', '') for r in p.get('roles', [])[:1])
+        people.append((p, role))
+    seen = set()
+    for p, role in people:
+        if p.get('id') in seen:
+            continue
+        seen.add(p.get('id'))
+        photo = tmdb_api.image(p.get('profile_path'), 'w185')
+        add_dir('%s  [COLOR grey]%s[/COLOR]' % (p.get('name', ''), role or ''),
+                {'action': 'person', 'pid': p['id'], 'n': p.get('name', '')},
+                photo or 'DefaultActor.png', art={'thumb': photo or 'DefaultActor.png', 'poster': photo})
+    xbmcplugin.setContent(HANDLE, 'actors')
+    end_dir()
+
+
+def person(pid, name):
+    t = need_tmdb()
+    if not t:
+        return
+    c = t.get('person/%s/combined_credits' % pid, ttl=7 * 86400)
+    items, seen = [], set()
+    for r in c.get('cast', []) + c.get('crew', []):
+        key = (r.get('media_type'), r.get('id'))
+        if key in seen or r.get('media_type') not in ('movie', 'tv'):
+            continue
+        if r.get('media_type') == 'tv' and (r.get('episode_count') or 0) < 2 and r.get('character') in ('Self', 'Himself', 'Herself'):
+            continue
+        seen.add(key)
+        items.append(r)
+    items.sort(key=lambda r: -(r.get('vote_count') or 0))
+    show_results(items[:80], None, name)
+
+
+def search_person():
+    q = xbmcgui.Dialog().input('Hľadať herca / režiséra', type=xbmcgui.INPUT_ALPHANUM).strip()
+    if not q:
+        return
+    t = get_tmdb()
+    if not t:
+        return
+    res = t.get('search/person', {'query': q}, ttl=86400).get('results', [])
+    if not res:
+        notify('Nenašiel som „%s“' % q)
+        return
+    if len(res) == 1:
+        p = res[0]
+    else:
+        labels = ['%s  (%s)' % (p.get('name', ''), ', '.join(k.get('title') or k.get('name') or '' for k in p.get('known_for', [])[:2]))
+                  for p in res[:15]]
+        i = xbmcgui.Dialog().select('Vyber osobu', labels)
+        if i < 0:
+            return
+        p = res[i]
+    xbmc.executebuiltin('Container.Update(%s)' % url(action='person', pid=p['id'], n=p.get('name', '')))
+
+
+def saga(cid):
+    t = need_tmdb()
+    if not t:
+        return
+    c = t.get('collection/%s' % cid, ttl=7 * 86400)
+    parts = sorted(c.get('parts', []), key=lambda r: r.get('release_date') or '9999')
+    show_results([dict(r, media_type='movie') for r in parts], 'movie', c.get('name', 'Sága'))
+
+
+def saga_of(tid):
+    d = tmdb_details('movie', tid) or {}
+    col = d.get('belongs_to_collection')
+    if not col:
+        notify('Tento film nepatrí do žiadnej ságy')
+        end_dir(False)
+        return
+    saga(col['id'])
+
+
+def search_saga():
+    q = xbmcgui.Dialog().input('Hľadať ságu (napr. Harry Potter)', type=xbmcgui.INPUT_ALPHANUM).strip()
+    if not q:
+        return
+    t = get_tmdb()
+    res = t.get('search/collection', {'query': q}, ttl=86400).get('results', []) if t else []
+    if not res:
+        notify('Ságu „%s“ som nenašiel' % q)
+        return
+    i = 0 if len(res) == 1 else xbmcgui.Dialog().select('Vyber ságu', [r.get('name', '') for r in res[:15]])
+    if i < 0:
+        return
+    xbmc.executebuiltin('Container.Update(%s)' % url(action='saga', cid=res[i]['id']))
+
+
+# ===================================================================== prekvap ma, filter, trailer
+def surprise():
+    t = get_tmdb()
+    if not t:
+        notify('Najprv zadaj TMDB kľúč v nastaveniach', True)
+        return
+    gm = sorted(genre_map(t, 'movie').items(), key=lambda x: parser.strip_accents(x[1]))
+    i = xbmcgui.Dialog().select('Prekvap ma – žáner', ['Akýkoľvek'] + [n for _, n in gm])
+    if i < 0:
+        return
+    genre = '' if i == 0 else str(gm[i - 1][0])
+    import random
+    base = {'sort_by': 'popularity.desc', 'vote_average.gte': 7, 'vote_count.gte': 800, 'with_genres': genre}
+    progress = xbmcgui.DialogProgress()
+    progress.create('Prekvap ma', 'Hľadám dobrý film, ktorý je na Webshare…')
+    tried = set()
+    try:
+        first = t.get('discover/movie', dict(base, page=1), ttl=86400)
+        pages = max(1, min(int(first.get('total_pages') or 1), 25))
+        for attempt in range(12):
+            if progress.iscanceled():
+                return
+            res = t.get('discover/movie', dict(base, page=random.randint(1, pages)), ttl=86400).get('results', [])
+            res = [r for r in res if r['id'] not in tried and WATCH.state('m:%s' % r['id'])[0] != 'watched']
+            if not res:
+                continue
+            r = random.choice(res)
+            tried.add(r['id'])
+            title, orig, date = tmdb_title('movie', r)
+            year = int(date[:4]) if date[:4].isdigit() else 0
+            progress.update(int(100 * attempt / 12), 'Overujem: %s (%s)' % (title, year or '?'))
+            if not movie_versions(title, orig, year, r['id']):
+                continue
+            progress.close()
+            choice = xbmcgui.Dialog().yesno(
+                'Prekvap ma', '[B]%s[/B] (%s)  ★ %.1f\n%s' % (title, year or '?', r.get('vote_average') or 0,
+                                                            (r.get('overview') or '')[:300]),
+                nolabel='Iný film', yeslabel='Pustiť')
+            if choice:
+                xbmc.executebuiltin('PlayMedia(%s)' % url(action='movie_play', id=r['id'], t=title, o=orig, y=year))
+                return
+            progress.create('Prekvap ma', 'Hľadám ďalší…')
+        notify('Nenašiel som vhodný film, skús iný žáner')
+    finally:
+        progress.close()
+
+
+FILTER_YEARS = [('Ľubovoľný rok', ''), ('od 2024', '2024'), ('od 2020', '2020'), ('od 2015', '2015'),
+                ('od 2010', '2010'), ('od 2000', '2000'), ('od 1990', '1990')]
+FILTER_RATING = [('Ľubovoľné hodnotenie', ''), ('6+', '6'), ('7+', '7'), ('8+', '8')]
+
+
+def filter_wizard(kind):
+    t = get_tmdb()
+    if not t:
+        notify('Najprv zadaj TMDB kľúč v nastaveniach', True)
+        return
+    dlg = xbmcgui.Dialog()
+    provs = [('Ľubovoľná služba', '')] + [(n, pid) for n, pid, _, _ in PROVIDERS + PROVIDERS_US]
+    i = dlg.select('Filter – služba', [n for n, _ in provs])
+    if i < 0:
+        return
+    pv = provs[i][1]
+    gm = [('Ľubovoľný žáner', '')] + sorted([(n, str(g)) for g, n in genre_map(t, kind).items()],
+                                           key=lambda x: parser.strip_accents(x[0]))
+    i = dlg.select('Filter – žáner', [n for n, _ in gm])
+    if i < 0:
+        return
+    g = gm[i][1]
+    i = dlg.select('Filter – rok', [n for n, _ in FILTER_YEARS])
+    if i < 0:
+        return
+    yf = FILTER_YEARS[i][1]
+    i = dlg.select('Filter – hodnotenie', [n for n, _ in FILTER_RATING])
+    if i < 0:
+        return
+    rmin = FILTER_RATING[i][1]
+    date_key = 'primary_release_date' if kind == 'movie' else 'first_air_date'
+    sorts = [('Najpopulárnejšie', 'popularity.desc'), ('Najnovšie', date_key + '.desc'),
+             ('Najlepšie hodnotené', 'vote_average.desc')]
+    i = dlg.select('Filter – zoradiť', [n for n, _ in sorts])
+    if i < 0:
+        return
+    params = {'action': 'tlist', 'kind': kind, 'src': 'filter', 'sb': sorts[i][1]}
+    for k, v in (('pv', pv), ('g', g), ('yf', yf), ('r', rmin)):
+        if v:
+            params[k] = v
+    xbmc.executebuiltin('Container.Update(%s)' % url(**params))
+
+
+def trailer(kind, tid):
+    t = get_tmdb()
+    if not t:
+        return
+    vids = []
+    for lang in (t.lang, 'cs-CZ', 'en-US'):
+        try:
+            vids += t.get('%s/%s/videos' % (kind, tid), {'language': lang}, ttl=7 * 86400).get('results', [])
+        except TMDBError:
+            pass
+    yt = [v for v in vids if v.get('site') == 'YouTube']
+    yt.sort(key=lambda v: (v.get('type') != 'Trailer', not v.get('official')))
+    if not yt:
+        notify('Trailer som nenašiel')
+        return
+    if not xbmc.getCondVisibility('System.HasAddon(plugin.video.youtube)'):
+        if xbmcgui.Dialog().yesno(NAME, 'Na trailery treba doplnok YouTube.\nNainštalovať ho teraz?'):
+            xbmc.executebuiltin('InstallAddon(plugin.video.youtube)')
+        return
+    xbmc.executebuiltin('PlayMedia(plugin://plugin.video.youtube/play/?video_id=%s)' % yt[0]['key'])
+
+
 def movies_menu():
     add_action('[B]Hľadať film podľa názvu[/B]', {'action': 'search', 'mode': 'tmdb_movie'},
                'DefaultAddonsSearch.png')
@@ -1270,6 +1674,11 @@ def movies_menu():
     add_dir('Podľa žánru', {'action': 'genres', 'kind': 'movie'}, 'DefaultGenre.png')
     add_dir('Podľa roku', {'action': 'years'}, 'DefaultYear.png')
     add_dir('Zoznam A – Z', {'action': 'az_menu', 'kind': 'movie'}, 'DefaultMovieTitle.png')
+    add_dir('[COLOR lime]Odporúčané pre teba[/COLOR]', {'action': 'recommended', 'kind': 'movie'}, 'DefaultMovies.png')
+    add_action('[COLOR lime]Prekvap ma[/COLOR]', {'action': 'surprise'}, 'DefaultAddonsSearch.png')
+    add_action('Filter (služba, žáner, rok, hodnotenie)', {'action': 'filter', 'kind': 'movie'}, 'DefaultAddonsSearch.png')
+    add_action('Hľadať herca / režiséra', {'action': 'search_person'}, 'DefaultActor.png')
+    add_action('Hľadať ságu', {'action': 'search_saga'}, 'DefaultSets.png')
     end_dir(cache=True)
 
 
@@ -1282,6 +1691,10 @@ def tvshows_menu():
     add_dir('Práve vysielané', {'action': 'tlist', 'kind': 'tv', 'src': 'airing'}, 'DefaultTVShows.png')
     add_dir('Podľa žánru', {'action': 'genres', 'kind': 'tv'}, 'DefaultGenre.png')
     add_dir('Zoznam A – Z', {'action': 'az_menu', 'kind': 'tv'}, 'DefaultTVShowTitle.png')
+    add_dir('[COLOR lime]Odporúčané pre teba[/COLOR]', {'action': 'recommended', 'kind': 'tv'}, 'DefaultTVShows.png')
+    add_dir('Sledované seriály (kalendár)', {'action': 'followed'}, 'DefaultTVShows.png')
+    add_action('Filter (služba, žáner, rok, hodnotenie)', {'action': 'filter', 'kind': 'tv'}, 'DefaultAddonsSearch.png')
+    add_action('Hľadať herca / tvorcu', {'action': 'search_person'}, 'DefaultActor.png')
     end_dir(cache=True)
 
 
@@ -1303,6 +1716,7 @@ LIST_SOURCES = {
         'genre': ('discover/movie', {'sort_by': 'popularity.desc', 'vote_count.gte': 50}),
         'year': ('discover/movie', {'sort_by': 'popularity.desc', 'vote_count.gte': 20}),
         'search': ('search/movie', {}),
+        'filter': ('discover/movie', {}),
         'prov_pop': ('discover/movie', {}),
         'prov_new': ('discover/movie', {}),
         'prov_top': ('discover/movie', {}),
@@ -1314,6 +1728,7 @@ LIST_SOURCES = {
         'airing': ('tv/on_the_air', {}),
         'genre': ('discover/tv', {'sort_by': 'popularity.desc', 'vote_count.gte': 30}),
         'search': ('search/tv', {}),
+        'filter': ('discover/tv', {}),
         'prov_pop': ('discover/tv', {}),
         'prov_new': ('discover/tv', {}),
         'prov_top': ('discover/tv', {}),
@@ -1322,7 +1737,7 @@ LIST_SOURCES = {
         'net_top': ('discover/tv', {}),
     },
 }
-EXTRA_KEYS = ('g', 'y', 'q', 'pv', 'nw')
+EXTRA_KEYS = ('g', 'y', 'q', 'pv', 'nw', 'yf', 'r', 'sb')
 WATCH_REGION = 'CZ'
 # TMDB ID služieb (overené cez /watch/providers): (názov, id, región, typ ponuky)
 PROVIDERS = [
@@ -1361,6 +1776,18 @@ def source_request(kind, src):
         p['primary_release_year'] = PARAMS.get('y', '')
     if src == 'search':
         p['query'] = PARAMS.get('q', '')
+    if src == 'filter':
+        p.update({'sort_by': PARAMS.get('sb', 'popularity.desc'), 'with_genres': PARAMS.get('g', ''),
+                  'vote_average.gte': PARAMS.get('r', ''),
+                  'vote_count.gte': 300 if PARAMS.get('sb') == 'vote_average.desc' else 30})
+        if PARAMS.get('yf'):
+            p['primary_release_date.gte' if kind == 'movie' else 'first_air_date.gte'] = '%s-01-01' % PARAMS['yf']
+        if PARAMS.get('sb', '').startswith(('primary_release_date', 'first_air_date')):
+            p[('primary_release_date' if kind == 'movie' else 'first_air_date') + '.lte'] = datetime.date.today().isoformat()
+        if PARAMS.get('pv'):
+            region, mt = prov_region(PARAMS['pv'])
+            p.update({'with_watch_providers': PARAMS['pv'], 'watch_region': region,
+                      'with_watch_monetization_types': mt})
     if src.startswith('net_'):
         today = datetime.date.today().isoformat()
         p['with_networks'] = PARAMS.get('nw', '')
@@ -1447,11 +1874,13 @@ def add_tmdb_item(kind, r, genres, suffix=''):
             'rating': rating, 'votes': r.get('vote_count') or 0, 'premiered': date,
             'genre': [genres[g] for g in r.get('genre_ids', []) if g in genres],
             'mediatype': 'movie' if kind == 'movie' else 'tvshow'}
+    extra_ctx = catalog_context(kind, r['id'], title)
     if kind == 'movie':
         params = {'id': r['id'], 't': title, 'o': orig, 'y': year}
         context = [('Stiahnuť najlepšiu verziu',
                     'RunPlugin(%s)' % url(action='download_best', k='movie', **params))]
         label = watch_mark(label, 'm:%s' % r['id'], info, context)
+        context += extra_ctx
         if setting_bool('autoplay'):
             context.append(('Zobraziť všetky verzie',
                             'Container.Update(%s)' % url(action='movie', **params)))
@@ -1459,8 +1888,31 @@ def add_tmdb_item(kind, r, genres, suffix=''):
         else:
             add_dir(label, dict(params, action='movie'), art=art, info=info, context=context)
     else:
+        if str(r['id']) in load_json('follow.json', {}):
+            label += '  [COLOR lightskyblue](sledujem)[/COLOR]'
         add_dir(label, {'action': 'show', 'id': r['id'], 't': title, 'o': orig},
-                art=art, info=info)
+                art=art, info=info, context=extra_ctx)
+
+
+def catalog_context(kind, tid, title):
+    """Spoločné kontextové menu pre film/seriál z katalógu."""
+    tid = str(tid)
+    ctx = []
+    if tid in load_json('mylist.json', {}).get(kind, {}):
+        ctx.append(('Odstrániť z Môjho zoznamu', 'RunPlugin(%s)' % url(action='mylist_del', kind=kind, id=tid)))
+    else:
+        ctx.append(('Pridať do Môjho zoznamu', 'RunPlugin(%s)' % url(action='mylist_add', kind=kind, id=tid)))
+    if kind == 'tv':
+        if tid in load_json('follow.json', {}):
+            ctx.append(('Prestať sledovať seriál', 'RunPlugin(%s)' % url(action='unfollow', id=tid)))
+        else:
+            ctx.append(('Sledovať seriál (nové diely)', 'RunPlugin(%s)' % url(action='follow', id=tid)))
+    ctx.append(('Podobné tituly', 'Container.Update(%s)' % url(action='similar', kind=kind, id=tid)))
+    ctx.append(('Herci a tvorcovia', 'Container.Update(%s)' % url(action='credits', kind=kind, id=tid)))
+    if kind == 'movie':
+        ctx.append(('Celá sága', 'Container.Update(%s)' % url(action='saga_of', id=tid)))
+    ctx.append(('Pozrieť trailer', 'RunPlugin(%s)' % url(action='trailer', kind=kind, id=tid)))
+    return ctx
 
 
 def tlist(kind, src, page):
@@ -2541,7 +2993,7 @@ def clear_cache():
 
 
 # ===================================================================== router
-ACTIONS_ONLY = ('sleep_timer', 'cz_add', 'cz_del', 'noop', 'mark', 'watch_remove', 'speed_test', 'cache_optimize', 'download', 'download_best', 'recent_refresh', 'search', 'account', 'settings', 'history_del', 'history_clear', 'clear_cache')
+ACTIONS_ONLY = ('mylist_add', 'mylist_del', 'follow', 'unfollow', 'search_person', 'search_saga', 'surprise', 'filter', 'trailer', 'sleep_timer', 'cz_add', 'cz_del', 'noop', 'mark', 'watch_remove', 'speed_test', 'cache_optimize', 'download', 'download_best', 'recent_refresh', 'search', 'account', 'settings', 'history_del', 'history_clear', 'clear_cache')
 
 
 def router():
@@ -2652,6 +3104,40 @@ def router():
             mark(p.get('key', ''), p.get('w') == '1')
         elif a == 'watch_remove':
             watch_remove(p.get('key', ''))
+        elif a == 'mylist':
+            mylist()
+        elif a == 'mylist_add':
+            mylist_add(p.get('kind', 'movie'), p.get('id'))
+        elif a == 'mylist_del':
+            mylist_del(p.get('kind', 'movie'), p.get('id'))
+        elif a == 'follow':
+            follow(p.get('id'))
+        elif a == 'unfollow':
+            unfollow(p.get('id'))
+        elif a == 'followed':
+            followed()
+        elif a == 'similar':
+            similar(p.get('kind', 'movie'), p.get('id'))
+        elif a == 'recommended':
+            recommended(p.get('kind', 'movie'))
+        elif a == 'credits':
+            credits(p.get('kind', 'movie'), p.get('id'))
+        elif a == 'person':
+            person(p.get('pid'), p.get('n', ''))
+        elif a == 'search_person':
+            search_person()
+        elif a == 'saga':
+            saga(p.get('cid'))
+        elif a == 'saga_of':
+            saga_of(p.get('id'))
+        elif a == 'search_saga':
+            search_saga()
+        elif a == 'surprise':
+            surprise()
+        elif a == 'filter':
+            filter_wizard(p.get('kind', 'movie'))
+        elif a == 'trailer':
+            trailer(p.get('kind', 'movie'), p.get('id'))
         elif a == 'sleep_timer':
             sleep_timer()
         elif a == 'speed_test':

@@ -10,8 +10,12 @@ import xbmcaddon
 import xbmcgui
 import xbmcvfs
 
+import time
+
+from resources.lib import parser
 from resources.lib import tmdb as tmdb_api
 from resources.lib.watch import WatchStore
+from resources.lib.webshare import Webshare, WebshareError
 
 ADDON = xbmcaddon.Addon()
 NAME = ADDON.getAddonInfo('name')
@@ -122,7 +126,7 @@ class Player(xbmc.Player):
             xbmc.sleep(300)
             audio = self.getAvailableAudioStreams() or []
             subs = self.getAvailableSubtitleStreams() or []
-        except RuntimeError:
+        except Exception:  # bez informácií o stopách nič nemeníme
             return
         for lang in order:
             for i, name in enumerate(audio):
@@ -243,14 +247,107 @@ class Player(xbmc.Player):
         xbmc.executebuiltin('PlayMedia(%s?%s)' % (PLUGIN, urlencode(params)))
 
 
+FOLLOW_EVERY = 6 * 3600
+FOLLOW_FIRST = 120
+
+
+def _load(name):
+    try:
+        with open(os.path.join(PROFILE, name), 'r', encoding='utf-8') as fh:
+            return json.load(fh)
+    except (IOError, OSError, ValueError):
+        return {}
+
+
+def _save(name, data):
+    try:
+        with open(os.path.join(PROFILE, name), 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    except (IOError, OSError):
+        pass
+
+
+def ws_client():
+    user = ADDON.getSetting('username').strip()
+    if not user or not ADDON.getSetting('password'):
+        return None
+    token = ADDON.getSetting('wst') if ADDON.getSetting('wst_user') == user else ''
+
+    def on_token(t):
+        ADDON.setSetting('wst', t)
+        ADDON.setSetting('wst_user', user)
+    return Webshare(user, ADDON.getSetting('password'), token, ADDON.getSetting('device_uuid'), on_token)
+
+
+def episode_on_webshare(client, names, s, e):
+    words_sets = []
+    for n in names:
+        main = (n or '').split(':')[0]
+        w = [x for x in parser.normalize(main).split() if x not in ('the', 'a', 'an') and (len(x) > 1 or x.isdigit())]
+        if w and w not in words_sets:
+            words_sets.append(w)
+    for words in words_sets:
+        for code in ('s%02de%02d' % (s, e), '%dx%02d' % (s, e)):
+            try:
+                _, files = client.search('%s %s' % (' '.join(words), code), limit=50)
+            except (WebshareError, OSError):
+                return False
+            for f in files:
+                m = parser.analyze(f.get('name', ''))
+                part = parser.title_part(f.get('name', ''))
+                if m['episode'] == (s, e) and all((' %s ' % w) in part for w in words):
+                    return True
+    return False
+
+
+def check_followed():
+    """Pri sledovaných seriáloch zistí, či je najnovší vydaný diel už na Webshare, a upozorní."""
+    follow = _load('follow.json')
+    t = get_tmdb()
+    client = ws_client()
+    if not follow or not t or not client:
+        return
+    changed = False
+    for tid, f in follow.items():
+        if MONITOR.abortRequested():
+            break
+        try:
+            d = t.get('tv/%s' % tid, ttl=6 * 3600)
+        except tmdb_api.TMDBError:
+            continue
+        last = d.get('last_episode_to_air') or {}
+        s, e = last.get('season_number'), last.get('episode_number')
+        if not s or not e or [s, e] == f.get('notified'):
+            continue
+        names = [d.get('name'), d.get('original_name')]
+        if episode_on_webshare(client, names, s, e):
+            f['notified'] = [s, e]
+            changed = True
+            title = d.get('name') or f.get('t', '')
+            log('Nový diel na Webshare: %s S%02dE%02d' % (title, s, e))
+            xbmcgui.Dialog().notification('Nový diel na Webshare', '%s  S%02dE%02d' % (title, s, e),
+                                          tmdb_api.image(d.get('poster_path'), 'w185') or xbmcgui.NOTIFICATION_INFO,
+                                          10000)
+            xbmc.sleep(11000)
+    if changed:
+        _save('follow.json', follow)
+
+
 MONITOR = xbmc.Monitor()
 
 if __name__ == '__main__':
     player = Player()
     log('spustená')
+    next_follow = time.time() + FOLLOW_FIRST
     while not MONITOR.abortRequested():
         if MONITOR.waitForAbort(2):
             break
         player.tick()
+        if time.time() >= next_follow and not player.isPlayingVideo():
+            next_follow = time.time() + FOLLOW_EVERY
+            try:
+                check_followed()
+            except Exception as exc:  # služba nesmie spadnúť
+                log('Kontrola sledovaných zlyhala: %s' % exc)
     if player.current:
         player.save(player.store.progress(player.pos, player.total))
