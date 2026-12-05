@@ -100,7 +100,7 @@ class Webshare(object):
         code = root.findtext('code') or ''
         message = root.findtext('message') or code or 'Neznáma chyba'
         # Token mohol expirovať – raz sa prihlásime nanovo a skúsime znova.
-        not_auth = any(h in message.lower() for h in ('unavailable', 'not found', 'removed'))
+        not_auth = any(h in message.lower() for h in ('unavailable', 'not found', 'removed', 'too many', 'limit'))
         if auth and retry and self.has_credentials() and not not_auth:
             self.login()
             return self._call(endpoint, data, auth=True, retry=False)

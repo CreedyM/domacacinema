@@ -377,10 +377,12 @@ def series_files(q, cache_only=False):
 
 
 UNAVAILABLE_HINTS = ('unavailable', 'not found', 'removed', 'nedostup')
+LIMIT_HINTS = ('too many', 'limit')
 
 
 def resolve_link(client, idents):
-    """Skúša verzie po poradí; dočasne nedostupné preskočí a zapamätá si ich."""
+    """Skúša verzie po poradí; dočasne nedostupné preskočí a zapamätá si ich.
+    Limit účtu (priveľa prehrávaní/zariadení) nie je chyba súboru – hneď skončí s jasnou správou."""
     last = None
     for i, ident in enumerate(idents):
         try:
@@ -388,7 +390,14 @@ def resolve_link(client, idents):
         except WebshareError as exc:
             last = exc
             msg = str(exc).lower()
-            if not (any(h in msg for h in UNAVAILABLE_HINTS) or 'FILE_LINK' in (exc.code or '')):
+            if any(h in msg for h in LIMIT_HINTS) or exc.code == 'FILE_LINK_FATAL_5':
+                log('Limit účtu Webshare: %s' % exc)
+                xbmcgui.Dialog().ok('Webshare – limit účtu',
+                                    'Na tvojom účte beží priveľa prehrávaní alebo zariadení naraz.\n'
+                                    'Zastav prehrávanie alebo sťahovanie na inom zariadení '
+                                    '(TV, box, Stream Cinema) a skús to o 1–2 minúty znova.')
+                raise WebshareError('Priveľa prehrávaní na účte naraz', 'LIMIT')
+            if not any(h in msg for h in UNAVAILABLE_HINTS):
                 raise
             BAD.add(ident)
             log('Súbor %s nedostupný (%s), skúšam ďalšiu verziu' % (ident, exc))
@@ -424,7 +433,9 @@ def start_playback(idents, p, title=''):
         return
     try:
         ident, link = resolve_link(client, idents)
-    except WebshareError:
+    except WebshareError as exc:
+        if exc.code == 'LIMIT':
+            raise
         # všetky zadané verzie padli – ak poznáme titul, skúsime ostatné verzie z Webshare
         if p.get('k') in ('movie', 'tv') and p.get('id') and not p.get('_retry'):
             versions = (movie_versions(p.get('t', ''), p.get('o', ''), int(p.get('y') or 0), p.get('id'))

@@ -90,7 +90,7 @@ class BadFiles(object):
     """Súbory, ktoré Webshare hlásil ako dočasne nedostupné – na pár hodín ich odsunieme dole."""
 
     def __init__(self, profile):
-        self.path = os.path.join(profile, 'bad_files.json')
+        self.path = os.path.join(profile, 'bad_files_v2.json')  # v2: staré nesprávne značky (limit účtu) sa zahodia
         self._data = None
 
     def _fresh(self):

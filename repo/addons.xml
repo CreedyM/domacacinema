@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addons>
-<addon id="plugin.video.wscinema" name="Domáca Cinema" version="1.9.2" provider-name="Domáca Cinema">
+<addon id="plugin.video.wscinema" name="Domáca Cinema" version="1.9.3" provider-name="Domáca Cinema">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
     </requires>
@@ -16,7 +16,8 @@
         <disclaimer lang="sk_SK">Addon je len klient k tvojmu účtu Webshare. Púšťaj iba obsah, na ktorý máš práva.</disclaimer>
         <platform>all</platform>
         <license>GPL-3.0-or-later</license>
-        <news>1.9.2 – inštalácia a aktualizácie z repozitára Domáca Cinema (GitHub); TMDB kľúč sa zadáva v nastaveniach.
+        <news>1.9.3 – limit Webshare účtu (priveľa prehrávaní/zariadení) sa hlási jasne a neskúšajú sa zbytočne ďalšie verzie.
+1.9.2 – inštalácia a aktualizácie z repozitára Domáca Cinema (GitHub); TMDB kľúč sa zadáva v nastaveniach.
 1.9.1 – automatický CZ/SK zvuk alebo titulky, „Si tu ešte?“ po N dieloch za sebou, časovač vypnutia.
 1.9.0 – TV kanál A&amp;E; České relácie (dabing) – hľadanie podľa českého názvu, vlastný zoznam; diely aj bez SxxExx (díl 5, E07).
 1.8.3 – seriály: položka Na Webshare (všetky nájdené diely), počty pri sériách, značka WS pri dieloch; presnejšie párovanie názvov s dvojbodkou; znaky čitateľné na TV.
