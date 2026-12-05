@@ -6,6 +6,7 @@
         <setting id="wst" type="text" visible="false" default=""/>
         <setting id="wst_user" type="text" visible="false" default=""/>
         <setting id="device_uuid" type="text" visible="false" default=""/>
+        <setting id="stable_device" type="bool" label="Stály identifikátor zariadenia pre Webshare (odporúčané)" default="true"/>
     </category>
     <category label="Katalóg (TMDB)">
         <setting id="tmdb_key" type="text" label="TMDB API kľúč" default=""/>

@@ -105,9 +105,29 @@ def end_dir(succeeded=True, cache=False):
 
 
 # ===================================================================== klienti
+def stable_device_id():
+    """Stály identifikátor zariadenia odvodený z MAC adresy – po preinštalovaní či aktualizácii
+    sa Webshare neohlási ako nové zariadenie. None, ak MAC nie je k dispozícii (napr. Android ju skrýva)."""
+    mac = ''
+    for _ in range(10):
+        mac = (xbmc.getInfoLabel('Network.MacAddress') or '').strip().lower()
+        if mac and 'busy' not in mac and 'zaneprázd' not in mac:
+            break
+        xbmc.sleep(100)
+    if not re.match(r'^([0-9a-f]{2}:){5}[0-9a-f]{2}$', mac) or mac in ('00:00:00:00:00:00', '02:00:00:00:00:00'):
+        return None
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, 'domacacinema.' + mac))
+
+
 def get_client():
     user = setting('username').strip()
     device_uuid = setting('device_uuid')
+    if setting('stable_device') != 'false':
+        stable = stable_device_id()
+        if stable and stable != device_uuid:
+            device_uuid = stable
+            ADDON.setSetting('device_uuid', device_uuid)
+            log('Stály identifikátor zariadenia: %s' % device_uuid)
     if not device_uuid:
         device_uuid = str(uuid.uuid4())
         ADDON.setSetting('device_uuid', device_uuid)
