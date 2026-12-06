@@ -25,6 +25,9 @@
         <setting id="speed_mbps" type="text" label="Nameraná rýchlosť (Mbit/s)" default="" enable="false"/>
         <setting type="action" label="Spustiť test rýchlosti" action="RunPlugin(plugin://plugin.video.wscinema/?action=speed_test)" option="close"/>
         <setting type="action" label="Optimalizovať vyrovnávaciu pamäť (proti sekaniu)" action="RunPlugin(plugin://plugin.video.wscinema/?action=cache_optimize)" option="close"/>
+        <setting id="tv_tune_asked" type="bool" visible="false" default="false"/>
+        <setting type="action" label="Optimalizovať Kodi pre TV (plynulé filmy – frekvencia podľa filmu)" action="RunPlugin(plugin://plugin.video.wscinema/?action=tv_tune)" option="close"/>
+        <setting type="action" label="Vrátiť pôvodné nastavenia prehrávača Kodi" action="RunPlugin(plugin://plugin.video.wscinema/?action=tv_tune_revert)" option="close"/>
     </category>
     <category label="Sťahovanie">
         <setting id="download_dir" type="folder" label="Priečinok na sťahovanie (prázdne = Videá\Kodi)" default="" option="writeable"/>

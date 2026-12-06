@@ -2869,6 +2869,108 @@ def cache_optimize():
                               'Aby sa zmena prejavila, [B]reštartuj Kodi[/B].' % mem_mb)
 
 
+# Nastavenia Kodi pre plynulé filmy na TV (zhoda obnovovacej frekvencie s filmom, napr. 24p).
+# videoplayer.adjustrefreshrate: 0 = vypnuté, 1 = vždy, 2 = pri štarte/zastavení
+# videoplayer.pauseafterrefreshchange: pauza v desatinách sekundy (20 = 2 s)
+TV_TUNE = (('videoplayer.adjustrefreshrate', 2), ('videoplayer.pauseafterrefreshchange', 20))
+TV_TUNE_BACKUP = 'kodi_tv_backup.json'
+
+
+def kodi_setting(sid):
+    raw = xbmc.executeJSONRPC(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'Settings.GetSettingValue',
+                                          'params': {'setting': sid}}))
+    try:
+        return json.loads(raw)['result']['value']
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def kodi_set(sid, value):
+    raw = xbmc.executeJSONRPC(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'Settings.SetSettingValue',
+                                          'params': {'setting': sid, 'value': value}}))
+    ok = '"result":true' in raw.replace(' ', '')
+    if not ok:
+        log('Nastavenie %s=%s sa nepodarilo: %s' % (sid, value, raw))
+    return ok
+
+
+def tv_tune_done():
+    return all(kodi_setting(sid) == value for sid, value in TV_TUNE)
+
+
+def tv_tune(ask=False):
+    """Zapne prispôsobenie obnovovacej frekvencie displeja (plynulé 24p filmy na TV).
+    Pôvodné hodnoty uloží, aby sa dali vrátiť (tv_tune_revert)."""
+    android = xbmc.getCondVisibility('System.Platform.Android')
+    if tv_tune_done():
+        if not ask:
+            xbmcgui.Dialog().ok(NAME, 'Kodi je už nastavené pre plynulé prehrávanie filmov na TV.')
+        return
+    text = ('Nastaviť Kodi pre plynulé prehrávanie filmov na TV?\n'
+            'TV sa pri filme prepne na jeho snímkovú frekvenciu (napr. 24p) – bez trhania pri pohybe kamery.')
+    if not android:
+        text += '\n[COLOR orange]Toto zariadenie nie je TV/box s Androidom – na PC s monitorom to nemusí fungovať dobre.[/COLOR]'
+    if not xbmcgui.Dialog().yesno(NAME, text, nolabel='Nie', yeslabel='Áno, nastaviť'):
+        return
+    backup = {}
+    path = os.path.join(PROFILE, TV_TUNE_BACKUP)
+    if os.path.exists(path):  # neprepisovať pôvodné hodnoty, ak už záloha existuje
+        try:
+            with open(path, 'r', encoding='utf-8') as fh:
+                backup = json.load(fh)
+        except (IOError, OSError, ValueError):
+            backup = {}
+    for sid, _ in TV_TUNE:
+        if sid not in backup:
+            backup[sid] = kodi_setting(sid)
+    try:
+        os.makedirs(PROFILE, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump(backup, fh)
+    except (IOError, OSError) as exc:
+        log('Zálohu nastavení Kodi sa nepodarilo uložiť: %s' % exc)
+    ok = all([kodi_set(sid, value) for sid, value in TV_TUNE])
+    if ok:
+        log('Nastavené pre TV: prispôsobenie frekvencie pri štarte/zastavení, pauza 2 s')
+        xbmcgui.Dialog().ok(NAME, 'Hotovo. Filmy sa budú prehrávať v ich vlastnej frekvencii (napr. 24p).\n'
+                                  'Pri spustení filmu môže TV na chvíľu stmavnúť – to je prepnutie frekvencie.\n'
+                                  'Vrátiť sa dá v nastaveniach doplnku → Prehrávanie.')
+    else:
+        xbmcgui.Dialog().ok(NAME, 'Niektoré nastavenia sa nepodarilo zmeniť (podrobnosti v logu Kodi).\n'
+                                  'Ručne: Nastavenia → Prehrávač → Video → Prispôsobiť obnovovaciu frekvenciu displeja.')
+
+
+def tv_tune_revert():
+    path = os.path.join(PROFILE, TV_TUNE_BACKUP)
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            backup = json.load(fh)
+    except (IOError, OSError, ValueError):
+        backup = {}
+    if not backup:
+        backup = {'videoplayer.adjustrefreshrate': 0, 'videoplayer.pauseafterrefreshchange': 0}
+    for sid, value in backup.items():
+        if value is not None:
+            kodi_set(sid, value)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    log('Nastavenia Kodi pre TV vrátené: %s' % backup)
+    xbmcgui.Dialog().ok(NAME, 'Pôvodné nastavenia prehrávača Kodi sú vrátené.')
+
+
+def tv_tune_first_run():
+    """Pri prvom otvorení na TV/boxe s Androidom raz ponúkne nastavenie pre plynulé filmy."""
+    if setting('tv_tune_asked') == 'true' or not xbmc.getCondVisibility('System.Platform.Android'):
+        return
+    ADDON.setSetting('tv_tune_asked', 'true')
+    try:
+        tv_tune(ask=True)
+    except Exception as exc:  # ponuka nesmie zablokovať hlavné menu
+        log('Ponuka nastavenia pre TV zlyhala: %s' % exc)
+
+
 def speed_test():
     """Zmeria reálnu rýchlosť sťahovania z Webshare (jedno spojenie, ako pri prehrávaní)."""
     client = get_client()
@@ -3063,7 +3165,7 @@ def clear_cache():
 
 
 # ===================================================================== router
-ACTIONS_ONLY = ('mylist_add', 'mylist_del', 'follow', 'unfollow', 'search_person', 'search_saga', 'surprise', 'filter', 'trailer', 'sleep_timer', 'cz_add', 'cz_del', 'noop', 'mark', 'watch_remove', 'speed_test', 'cache_optimize', 'download', 'download_best', 'recent_refresh', 'search', 'account', 'settings', 'history_del', 'history_clear', 'clear_cache')
+ACTIONS_ONLY = ('mylist_add', 'mylist_del', 'follow', 'unfollow', 'search_person', 'search_saga', 'surprise', 'filter', 'trailer', 'sleep_timer', 'cz_add', 'cz_del', 'noop', 'mark', 'watch_remove', 'speed_test', 'cache_optimize', 'tv_tune', 'tv_tune_revert','download', 'download_best', 'recent_refresh', 'search', 'account', 'settings', 'history_del', 'history_clear', 'clear_cache')
 
 
 def router():
@@ -3071,6 +3173,7 @@ def router():
     p = PARAMS
     if not a:
         ensure_keymap()
+        tv_tune_first_run()
     try:
         if a == 'movies':
             movies_menu()
@@ -3220,6 +3323,10 @@ def router():
             speed_test()
         elif a == 'cache_optimize':
             cache_optimize()
+        elif a == 'tv_tune':
+            tv_tune()
+        elif a == 'tv_tune_revert':
+            tv_tune_revert()
         elif a == 'clear_cache':
             clear_cache()
         else:
