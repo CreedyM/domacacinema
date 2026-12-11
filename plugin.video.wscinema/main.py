@@ -892,6 +892,8 @@ def root():
     add_action('Časovač vypnutia' + ('  [COLOR yellow](zastaví o %s)[/COLOR]' % sleep_at if sleep_at else ''),
                {'action': 'sleep_timer'}, 'DefaultIconInfo.png')
     add_action('Test rýchlosti pripojenia', {'action': 'speed_test'}, 'DefaultNetwork.png')
+    add_action('Vzhľad Kodi  [COLOR grey]Arctic Fuse 3 / Estuary[/COLOR]', {'action': 'skin_menu'},
+               'DefaultAddonSkin.png')
     add_action('Nastavenia', {'action': 'settings'}, 'DefaultAddonService.png')
     end_dir()
 
@@ -2934,6 +2936,56 @@ def ensure_keymap():
         log('Klávesy sa nepodarilo nastaviť: %s' % exc)
 
 
+SKINS = [('Arctic Fuse 3', 'skin.arctic.fuse.3'), ('Estuary (pôvodný vzhľad Kodi)', 'skin.estuary')]
+
+
+def jsonrpc(method, **params):
+    try:
+        return json.loads(xbmc.executeJSONRPC(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method,
+                                                           'params': params})))
+    except ValueError:
+        return {}
+
+
+def skin_menu():
+    current = xbmc.getSkinDir()
+    names = [n + ('  [COLOR lime](zapnutý)[/COLOR]' if sid == current else '') for n, sid in SKINS]
+    i = xbmcgui.Dialog().select('Vzhľad Kodi', names)
+    if i < 0 or SKINS[i][1] == current:
+        return
+    skin_switch(SKINS[i][1])
+
+
+def skin_switch(target):
+    """Prepne skin a otázku „Ponechať zmenu?“ potvrdí sama – na pomalej TV ovládač
+    počas načítania skinu nereaguje a Kodi by sa po odpočte vrátilo späť."""
+    import threading
+    if not xbmc.getCondVisibility('System.HasAddon(%s)' % target):
+        xbmcgui.Dialog().ok(NAME, 'Skin nie je nainštalovaný.\nDoplnky → Inštalovať z repozitára → '
+                                  'Domáca Cinema → Vzhľad → Skin.')
+        return
+    jsonrpc('Addons.SetAddonEnabled', addonid=target, enabled=True)
+    done = threading.Event()
+
+    def confirm():
+        end = time.time() + 90
+        while time.time() < end and not done.is_set():
+            if xbmc.getCondVisibility('Window.IsActive(yesnodialog)'):
+                xbmc.sleep(400)
+                xbmc.executebuiltin('SendClick(yesnodialog,11)')
+                log('Skin %s: zmena potvrdená automaticky' % target)
+                done.set()
+                return
+            xbmc.sleep(250)
+
+    th = threading.Thread(target=confirm)
+    th.start()
+    log('Prepínam skin na %s' % target)
+    jsonrpc('Settings.SetSettingValue', setting='lookandfeel.skin', value=target)
+    th.join(95)
+    done.set()
+
+
 def kodi_major():
     try:
         return int(xbmc.getInfoLabel('System.BuildVersion').split('.')[0])
@@ -3285,6 +3337,8 @@ def router():
             brand_view()
         elif a == 'prov_continue':
             continue_menu(p.get('pv', ''))
+        elif a == 'skin_menu':
+            skin_menu()
         elif a == 'continue':
             continue_menu()
         elif a == 'mark':
