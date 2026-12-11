@@ -12,7 +12,7 @@
         <setting id="tmdb_key" type="text" label="TMDB API kľúč" default=""/>
         <setting id="tmdb_lang" type="enum" label="Jazyk názvov a popisov" values="Slovenčina (chýbajúce popisy po česky)|Čeština" default="0"/>
         <setting id="autoplay" type="bool" label="Po kliknutí na film/diel rovno prehrať najlepšiu verziu" default="false"/>
-        <setting id="brand_view" type="bool" label="Služby v štýle Netflix (veľké plagáty)" default="true"/>
+        <setting id="brand_view" type="bool" label="Služby v štýle Netflix (veľké plagáty a pozadie služby)" default="true"/>
         <setting id="prefer_czsk" type="bool" label="Uprednostniť CZ/SK verzie pred kvalitou" default="true"/>
         <setting type="action" label="Vymazať cache katalógu" action="RunPlugin(plugin://plugin.video.wscinema/?action=clear_cache)" option="close"/>
     </category>

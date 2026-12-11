@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.wscinema" name="Domáca Cinema" version="2.2.2" provider-name="Domáca Cinema">
+<addon id="plugin.video.wscinema" name="Domáca Cinema" version="2.2.3" provider-name="Domáca Cinema">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
     </requires>
@@ -15,7 +15,8 @@
         <disclaimer lang="sk_SK">Addon je len klient k tvojmu účtu Webshare. Púšťaj iba obsah, na ktorý máš práva.</disclaimer>
         <platform>all</platform>
         <license>GPL-3.0-or-later</license>
-        <news>2.2.2 – oprava: aj podmenu služieb sa načítajú nanovo.
+        <news>2.2.3 – nápisy služieb opäť biele; nastavenie „Služby v štýle Netflix“ vypína aj pozadie služby.
+2.2.2 – oprava: aj podmenu služieb sa načítajú nanovo.
 2.2.1 – oprava: nový vzhľad služieb sa zobrazí hneď (staré menu ostávalo v pamäti Kodi).
 2.2.0 – služby v štýle Netflix: farby a pozadie služby, veľké plagáty, Top 10 dnes, Pokračovať v pozeraní pre službu; pridaný Canal+.
 2.1.1 – pridaná služba Voyo (SK).

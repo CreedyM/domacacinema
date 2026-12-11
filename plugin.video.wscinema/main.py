@@ -45,11 +45,11 @@ def brand_fanart(pid):
 
 
 def btxt(pid, text):
-    color = BRAND.get(str(pid))
-    return '[COLOR %s]%s[/COLOR]' % (color, text) if color else text
+    """Farebné nápisy služieb boli na modrom pozadí Estuary zle čitateľné – nápisy ostávajú biele."""
+    return text
 
 
-if PARAMS.get('pv') and brand_fanart(PARAMS['pv']):
+if PARAMS.get('pv') and ADDON.getSetting('brand_view') != 'false' and brand_fanart(PARAMS['pv']):
     FANART = brand_fanart(PARAMS['pv'])
 
 SORTS = ['', 'recent', 'rating', 'largest', 'smallest']
@@ -918,7 +918,7 @@ def providers_menu(region='CZ'):
     for name, pid, _, _ in (PROVIDERS if region == 'CZ' else PROVIDERS_US):
         logo = logos.get(pid, 'DefaultStudios.png')
         add_dir('[B]%s[/B]' % btxt(pid, name), {'action': 'provider', 'pv': pid, 'n': name, 'ui': UI_VERSION}, logo,
-                art={'poster': logo, 'fanart': brand_fanart(pid) or FANART})
+                art={'poster': logo, 'fanart': (setting('brand_view') != 'false' and brand_fanart(pid)) or FANART})
     if region == 'CZ':
         add_dir('[B]Americké služby[/B]  [COLOR grey]Peacock, Paramount+, Hulu…[/COLOR]',
                 {'action': 'providers', 'rg': 'US', 'ui': UI_VERSION}, 'DefaultStudios.png')
