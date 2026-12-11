@@ -876,7 +876,7 @@ def root():
     add_dir('[B]České a slovenské filmy[/B]  [COLOR grey]klasika, novinky, rozprávky[/COLOR]',
             {'action': 'czsk'}, 'DefaultMovies.png')
     add_dir('[B]Podľa služby[/B]  [COLOR grey]Netflix, Apple TV+, Disney+, HBO Max…[/COLOR]',
-            {'action': 'providers'}, 'DefaultStudios.png')
+            {'action': 'providers', 'ui': '2'}, 'DefaultStudios.png')
     add_dir('[B]TV kanály[/B]  [COLOR grey]Crime + Investigation, ID, Discovery, Nat Geo…[/COLOR]',
             {'action': 'channels'}, 'DefaultNetwork.png')
     add_dir('Práve pridané na Webshare', {'action': 'recent_menu'}, 'DefaultRecentlyAddedMovies.png')
@@ -912,13 +912,13 @@ def providers_menu(region='CZ'):
     logos.update(provider_logos(t, region))
     for name, pid, _, _ in (PROVIDERS if region == 'CZ' else PROVIDERS_US):
         logo = logos.get(pid, 'DefaultStudios.png')
-        add_dir('[B]%s[/B]' % btxt(pid, name), {'action': 'provider', 'pv': pid, 'n': name}, logo,
+        add_dir('[B]%s[/B]' % btxt(pid, name), {'action': 'provider', 'pv': pid, 'n': name, 'ui': '2'}, logo,
                 art={'poster': logo, 'fanart': brand_fanart(pid) or FANART})
     if region == 'CZ':
         add_dir('[B]Americké služby[/B]  [COLOR grey]Peacock, Paramount+, Hulu…[/COLOR]',
-                {'action': 'providers', 'rg': 'US'}, 'DefaultStudios.png')
+                {'action': 'providers', 'rg': 'US', 'ui': '2'}, 'DefaultStudios.png')
     xbmcplugin.setPluginCategory(HANDLE, 'Americké služby' if region == 'US' else 'Podľa služby')
-    end_dir(cache=True)
+    end_dir()
 
 
 def provider_menu(pid, name):
