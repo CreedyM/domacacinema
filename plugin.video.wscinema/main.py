@@ -31,6 +31,26 @@ PARAMS = dict(parse_qsl(sys.argv[2][1:])) if len(sys.argv) > 2 else {}
 PROFILE = xbmcvfs.translatePath(ADDON.getAddonInfo('profile'))
 ADDON_PATH = xbmcvfs.translatePath(ADDON.getAddonInfo('path'))
 FANART = os.path.join(ADDON_PATH, 'resources', 'fanart_dc.jpg')
+# vzhľad služieb: farba značky (ARGB) a vlastné tmavé pozadie resources/media/brand/<id>.jpg
+BRAND = {'8': 'FFE50914', '350': 'FFC9CED3', '337': 'FF3B7BFF', '1899': 'FF3D6BFF', '119': 'FF00A8E1',
+         '1773': 'FF9A6BFF', '2536': 'FFFF3FA4', '627': 'FFB36BFF', '1928': 'FFFF4040', '381': 'FFE0E0E0',
+         '386': 'FFF5B700', '2303': 'FF3D8BFF', '15': 'FF1CE783', '43': 'FF00B7EB', '526': 'FFFFB800',
+         '34': 'FFC9A227', '151': 'FF33B5E8', '283': 'FFF47521', '99': 'FFFF3040', '520': 'FF4A90E2',
+         '73': 'FFA066FF', '300': 'FFF2E600', '207': 'FFA77BD1'}
+
+
+def brand_fanart(pid):
+    path = os.path.join(ADDON_PATH, 'resources', 'media', 'brand', '%s.jpg' % pid)
+    return path if os.path.exists(path) else None
+
+
+def btxt(pid, text):
+    color = BRAND.get(str(pid))
+    return '[COLOR %s]%s[/COLOR]' % (color, text) if color else text
+
+
+if PARAMS.get('pv') and brand_fanart(PARAMS['pv']):
+    FANART = brand_fanart(PARAMS['pv'])
 
 SORTS = ['', 'recent', 'rating', 'largest', 'smallest']
 LIMITS = [25, 50, 100]
@@ -892,7 +912,8 @@ def providers_menu(region='CZ'):
     logos.update(provider_logos(t, region))
     for name, pid, _, _ in (PROVIDERS if region == 'CZ' else PROVIDERS_US):
         logo = logos.get(pid, 'DefaultStudios.png')
-        add_dir(name, {'action': 'provider', 'pv': pid, 'n': name}, logo, art={'poster': logo})
+        add_dir('[B]%s[/B]' % btxt(pid, name), {'action': 'provider', 'pv': pid, 'n': name}, logo,
+                art={'poster': logo, 'fanart': brand_fanart(pid) or FANART})
     if region == 'CZ':
         add_dir('[B]Americké služby[/B]  [COLOR grey]Peacock, Paramount+, Hulu…[/COLOR]',
                 {'action': 'providers', 'rg': 'US'}, 'DefaultStudios.png')
@@ -901,11 +922,85 @@ def providers_menu(region='CZ'):
 
 
 def provider_menu(pid, name):
-    add_dir('Seriály', {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv'}, 'DefaultTVShows.png')
-    add_dir('Filmy', {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie'}, 'DefaultMovies.png')
-    add_dir('Rozprávky', {'action': 'provider_kids', 'pv': pid, 'n': name}, 'DefaultAddonGame.png')
+    """Úvodná obrazovka služby v štýle Netflixu: Top 10, rozpozerané, novinky, populárne…"""
+    tv, mv = 'DefaultTVShows.png', 'DefaultMovies.png'
+    add_dir('[B]%s[/B]' % btxt(pid, 'Top 10 dnes'), {'action': 'prov_top10', 'pv': pid, 'n': name},
+            'DefaultMusicTop100.png')
+    if prov_watching(pid):
+        add_dir('[B]%s[/B]' % btxt(pid, 'Pokračovať v pozeraní'), {'action': 'prov_continue', 'pv': pid, 'n': name},
+                'DefaultInProgressShows.png')
+    for label, kind, src, icon in (('Novinky – seriály', 'tv', 'prov_new', tv), ('Novinky – filmy', 'movie', 'prov_new', mv),
+                                   ('Populárne seriály', 'tv', 'prov_pop', tv), ('Populárne filmy', 'movie', 'prov_pop', mv),
+                                   ('Najlepšie hodnotené seriály', 'tv', 'prov_top', tv),
+                                   ('Najlepšie hodnotené filmy', 'movie', 'prov_top', mv)):
+        add_dir(btxt(pid, label), {'action': 'tlist', 'kind': kind, 'src': src, 'pv': pid}, icon)
+    add_dir(btxt(pid, 'Rozprávky'), {'action': 'provider_kids', 'pv': pid, 'n': name}, 'DefaultAddonGame.png')
+    add_dir('Všetky seriály  [COLOR grey]hľadať, A – Z[/COLOR]',
+            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv'}, tv)
+    add_dir('Všetky filmy  [COLOR grey]hľadať, A – Z[/COLOR]',
+            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie'}, mv)
     xbmcplugin.setPluginCategory(HANDLE, name)
-    end_dir(cache=True)
+    end_dir()
+
+
+ESTUARY_POSTER_VIEW = 51
+
+
+def brand_view():
+    """V službách prepne zoznam na veľké plagáty (Estuary) – vzhľad podobný Netflixu."""
+    if not PARAMS.get('pv') or setting('brand_view') == 'false' or xbmc.getSkinDir() != 'skin.estuary':
+        return
+    target = sys.argv[2] if len(sys.argv) > 2 else ''
+    for _ in range(30):
+        path = xbmc.getInfoLabel('Container.FolderPath')
+        if path.startswith(sys.argv[0].rstrip('/')) and path.endswith(target):
+            xbmc.executebuiltin('Container.SetViewMode(%d)' % ESTUARY_POSTER_VIEW)
+            return
+        xbmc.sleep(100)
+
+
+def prov_top10(pid):
+    """Top 10 dnes – filmy aj seriály spolu, podľa aktuálnej popularity na TMDB."""
+    t = need_tmdb()
+    if not t:
+        return
+    items = []
+    for kind in ('movie', 'tv'):
+        path, p = source_request(kind, 'prov_pop')
+        p['page'] = 1
+        try:
+            data = t.get(path, p, ttl=3 * 3600)
+        except TMDBError:
+            continue
+        results = data.get('results', [])[:10]
+        fill_overviews(t, path, p, results)
+        items += [(r.get('popularity') or 0, kind, r) for r in results]
+    items.sort(key=lambda x: -x[0])
+    genres = {'movie': genre_map(t, 'movie'), 'tv': genre_map(t, 'tv')}
+    for n, (_, kind, r) in enumerate(items[:10], 1):
+        add_tmdb_item(kind, r, genres[kind], prefix='[B]%s[/B]  ' % btxt(pid, '%d.' % n))
+    xbmcplugin.setContent(HANDLE, 'movies')
+    end_dir()
+
+
+def prov_watching(pid, limit=20):
+    """Rozpozerané tituly (posledných `limit`), ktoré sú v danej službe."""
+    t = get_tmdb()
+    if not t:
+        return set()
+    seen, keys = set(), set()
+    entries = sorted(WATCH.all().items(), key=lambda kv: kv[1].get('time', 0), reverse=True)
+    for key, e in entries:
+        k, tid = e.get('k'), e.get('id')
+        if k not in ('movie', 'tv') or not tid:
+            continue
+        if (k, tid) not in seen:
+            if len(seen) >= limit:
+                break
+            seen.add((k, tid))
+            if on_provider(t, k, tid, pid):
+                keys.add((k, str(tid)))
+    return keys
 
 
 def provider_kids_menu(pid, name):
@@ -1788,7 +1883,7 @@ PROVIDERS = [
     ('Netflix', '8', 'CZ', 'flatrate'), ('Apple TV+', '350', 'CZ', 'flatrate'),
     ('Disney+', '337', 'CZ', 'flatrate'), ('HBO Max', '1899', 'CZ', 'flatrate'),
     ('Prime Video', '119', 'CZ', 'flatrate'), ('SkyShowtime', '1773', 'CZ', 'flatrate'),
-    ('Oneplay', '2536', 'CZ', 'flatrate'), ('Voyo (SK)', '627', 'SK', 'flatrate'), ('Prima+', '1928', 'CZ', 'flatrate'),
+    ('Oneplay', '2536', 'CZ', 'flatrate'), ('Canal+', '381', 'CZ', 'flatrate'), ('Voyo (SK)', '627', 'SK', 'flatrate'), ('Prima+', '1928', 'CZ', 'flatrate'),
 ]
 PROVIDERS_US = [
     ('Peacock', '386', 'US', 'flatrate'), ('Paramount+', '2303', 'US', 'flatrate'),
@@ -1927,11 +2022,11 @@ def watch_mark(label, key, info=None, context=None):
     return label
 
 
-def add_tmdb_item(kind, r, genres, suffix=''):
+def add_tmdb_item(kind, r, genres, suffix='', prefix=''):
     title, orig, date = tmdb_title(kind, r)
     year = int(date[:4]) if date[:4].isdigit() else 0
     rating = r.get('vote_average') or 0
-    label = title + (' (%d)' % year if year else '')
+    label = prefix + title + (' (%d)' % year if year else '')
     if rating:
         label += '  [COLOR gold]★ %.1f[/COLOR]' % rating
     label += suffix
@@ -2710,9 +2805,12 @@ def next_ep(tid, s, e):
     return None
 
 
-def continue_menu():
+def continue_menu(pid=None):
     data = WATCH.all()
     entries = sorted(data.items(), key=lambda kv: kv[1].get('time', 0), reverse=True)
+    if pid:
+        allowed = prov_watching(pid)
+        entries = [(k, e) for k, e in entries if (e.get('k'), str(e.get('id'))) in allowed]
     shows_done = set()
     shown = 0
     for key, e in entries:
@@ -3109,10 +3207,12 @@ def router():
             prov_search(p.get('q', ''), p.get('kind', 'tv'), p.get('pv', ''), p.get('n', ''))
         elif a == 'prov_all':
             provider_all(p.get('kind', 'tv'), p.get('pv', ''))
+            brand_view()
         elif a == 'ws_menu':
             ws_menu()
         elif a == 'tlist':
             tlist(p['kind'], p['src'], int(p.get('page', 1)))
+            brand_view()
         elif a == 'genres':
             genres_menu(p['kind'])
         elif a == 'years':
@@ -3175,6 +3275,11 @@ def router():
             download(p)
         elif a == 'download_best':
             download_best(p)
+        elif a == 'prov_top10':
+            prov_top10(p.get('pv', ''))
+            brand_view()
+        elif a == 'prov_continue':
+            continue_menu(p.get('pv', ''))
         elif a == 'continue':
             continue_menu()
         elif a == 'mark':
