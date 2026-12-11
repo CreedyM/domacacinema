@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addons>
-<addon id="plugin.video.wscinema" name="Domáca Cinema" version="2.2.5" provider-name="Domáca Cinema">
+<addon id="plugin.video.wscinema" name="Domáca Cinema" version="2.2.6" provider-name="Domáca Cinema">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
     </requires>
@@ -16,7 +16,8 @@
         <disclaimer lang="sk_SK">Addon je len klient k tvojmu účtu Webshare. Púšťaj iba obsah, na ktorý máš práva.</disclaimer>
         <platform>all</platform>
         <license>GPL-3.0-or-later</license>
-        <news>2.2.5 – položka Vzhľad Kodi: prepnutie na Arctic Fuse 3 alebo Estuary s automatickým potvrdením.
+        <news>2.2.6 – Vzhľad Kodi: chýbajúci Arctic Fuse 3 sa sám stiahne, nainštaluje a zapne.
+2.2.5 – položka Vzhľad Kodi: prepnutie na Arctic Fuse 3 alebo Estuary s automatickým potvrdením.
 2.2.4 – názvy služieb v zozname opäť vo farbách služieb.
 2.2.3 – nápisy služieb opäť biele; nastavenie „Služby v štýle Netflix“ vypína aj pozadie služby.
 2.2.2 – oprava: aj podmenu služieb sa načítajú nanovo.

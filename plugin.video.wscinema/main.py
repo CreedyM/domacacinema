@@ -2949,7 +2949,13 @@ def jsonrpc(method, **params):
 
 def skin_menu():
     current = xbmc.getSkinDir()
-    names = [n + ('  [COLOR lime](zapnutý)[/COLOR]' if sid == current else '') for n, sid in SKINS]
+    names = []
+    for n, sid in SKINS:
+        if sid == current:
+            n += '  [COLOR lime](zapnutý)[/COLOR]'
+        elif not xbmc.getCondVisibility('System.HasAddon(%s)' % sid):
+            n += '  [COLOR grey](stiahne sa a zapne)[/COLOR]'
+        names.append(n)
     i = xbmcgui.Dialog().select('Vzhľad Kodi', names)
     if i < 0 or SKINS[i][1] == current:
         return
@@ -2957,33 +2963,80 @@ def skin_menu():
 
 
 def skin_switch(target):
-    """Prepne skin a otázku „Ponechať zmenu?“ potvrdí sama – na pomalej TV ovládač
-    počas načítania skinu nereaguje a Kodi by sa po odpočte vrátilo späť."""
+    """Prepne skin. Ak chýba, najprv ho stiahne z repozitára (aj so závislosťami).
+    Otázky Kodi (Inštalovať? / Prepnúť? / Ponechať zmenu?) potvrdí sama – na pomalej TV
+    ovládač počas načítania skinu nereaguje a Kodi by sa po odpočte vrátilo späť."""
     import threading
-    if not xbmc.getCondVisibility('System.HasAddon(%s)' % target):
-        xbmcgui.Dialog().ok(NAME, 'Skin nie je nainštalovaný.\nDoplnky → Inštalovať z repozitára → '
-                                  'Domáca Cinema → Vzhľad → Skin.')
+    if target != 'skin.estuary' and kodi_major() < 21:
+        xbmcgui.Dialog().ok(NAME, 'Arctic Fuse 3 potrebuje Kodi 21 alebo novšie.\n'
+                                  'Toto zariadenie má Kodi %d – najprv aktualizuj Kodi.' % kodi_major())
         return
-    jsonrpc('Addons.SetAddonEnabled', addonid=target, enabled=True)
-    done = threading.Event()
+    stop = threading.Event()
+    clicks = []
 
-    def confirm():
-        end = time.time() + 90
-        while time.time() < end and not done.is_set():
+    def confirm_all():
+        while not stop.is_set():
             if xbmc.getCondVisibility('Window.IsActive(yesnodialog)'):
                 xbmc.sleep(400)
                 xbmc.executebuiltin('SendClick(yesnodialog,11)')
-                log('Skin %s: zmena potvrdená automaticky' % target)
-                done.set()
-                return
+                clicks.append(time.time())
+                log('Skin %s: otázka potvrdená automaticky' % target)
+                xbmc.sleep(1500)
             xbmc.sleep(250)
 
-    th = threading.Thread(target=confirm)
-    th.start()
-    log('Prepínam skin na %s' % target)
-    jsonrpc('Settings.SetSettingValue', setting='lookandfeel.skin', value=target)
-    th.join(95)
-    done.set()
+    watcher = threading.Thread(target=confirm_all)
+    watcher.start()
+    try:
+        if not xbmc.getCondVisibility('System.HasAddon(%s)' % target):
+            if not skin_install(target):
+                return
+        jsonrpc('Addons.SetAddonEnabled', addonid=target, enabled=True)
+        if xbmc.getSkinDir() != target:
+            log('Prepínam skin na %s' % target)
+            jsonrpc('Settings.SetSettingValue', setting='lookandfeel.skin', value=target)
+        # počkáme, kým skin naozaj ostane zapnutý (otázka „Ponechať?“ príde až po načítaní)
+        end = time.time() + 90
+        since = None
+        while time.time() < end:
+            if xbmc.getSkinDir() == target:
+                since = since or time.time()
+                if time.time() - since > 20:
+                    break
+            else:
+                since = None
+            xbmc.sleep(500)
+    finally:
+        stop.set()
+        watcher.join(5)
+
+
+def skin_install(target):
+    """Stiahne skin z repozitára Domáca Cinema. Vráti True, keď je nainštalovaný."""
+    progress = xbmcgui.DialogProgressBG()
+    progress.create(NAME, 'Obnovujem repozitár…')
+    try:
+        xbmc.executebuiltin('UpdateAddonRepos')
+        xbmc.sleep(8000)
+        log('Inštalujem %s' % target)
+        xbmc.executebuiltin('InstallAddon(%s)' % target)
+        limit = 8 * 60
+        start = time.time()
+        while time.time() - start < limit:
+            if xbmc.getCondVisibility('System.HasAddon(%s)' % target):
+                progress.update(100, NAME, 'Arctic Fuse 3 nainštalovaný, zapínam…')
+                xbmc.sleep(1500)
+                return True
+            spent = int(time.time() - start)
+            progress.update(min(95, int(100 * spent / 300.0)), NAME,
+                            'Sťahujem Arctic Fuse 3 a jeho doplnky… %d s' % spent)
+            xbmc.sleep(1000)
+    finally:
+        progress.close()
+    xbmcgui.Dialog().ok(NAME, 'Arctic Fuse 3 sa nepodarilo nainštalovať.\n'
+                              'Najčastejšie chýba voľné miesto v zariadení – vymaž vyrovnávaciu pamäť Kodi '
+                              '(Nastavenia zariadenia → Aplikácie → Kodi → Úložisko) a skús znova.\n'
+                              'Skontroluj aj, či máš repozitár Domáca Cinema vo verzii 1.2.0.')
+    return False
 
 
 def kodi_major():
