@@ -917,7 +917,7 @@ def providers_menu(region='CZ'):
     logos.update(provider_logos(t, region))
     for name, pid, _, _ in (PROVIDERS if region == 'CZ' else PROVIDERS_US):
         logo = logos.get(pid, 'DefaultStudios.png')
-        add_dir('[B]%s[/B]' % btxt(pid, name), {'action': 'provider', 'pv': pid, 'n': name, 'ui': UI_VERSION}, logo,
+        add_dir('[B][COLOR %s]%s[/COLOR][/B]' % (BRAND.get(pid, 'FFFFFFFF'), name), {'action': 'provider', 'pv': pid, 'n': name, 'ui': UI_VERSION}, logo,
                 art={'poster': logo, 'fanart': (setting('brand_view') != 'false' and brand_fanart(pid)) or FANART})
     if region == 'CZ':
         add_dir('[B]Americké služby[/B]  [COLOR grey]Peacock, Paramount+, Hulu…[/COLOR]',
