@@ -934,11 +934,11 @@ def provider_menu(pid, name):
                                    ('Najlepšie hodnotené seriály', 'tv', 'prov_top', tv),
                                    ('Najlepšie hodnotené filmy', 'movie', 'prov_top', mv)):
         add_dir(btxt(pid, label), {'action': 'tlist', 'kind': kind, 'src': src, 'pv': pid}, icon)
-    add_dir(btxt(pid, 'Rozprávky'), {'action': 'provider_kids', 'pv': pid, 'n': name}, 'DefaultAddonGame.png')
+    add_dir(btxt(pid, 'Rozprávky'), {'action': 'provider_kids', 'pv': pid, 'n': name, 'ui': '2'}, 'DefaultAddonGame.png')
     add_dir('Všetky seriály  [COLOR grey]hľadať, A – Z[/COLOR]',
-            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv'}, tv)
+            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv', 'ui': '2'}, tv)
     add_dir('Všetky filmy  [COLOR grey]hľadať, A – Z[/COLOR]',
-            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie'}, mv)
+            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie', 'ui': '2'}, mv)
     xbmcplugin.setPluginCategory(HANDLE, name)
     end_dir()
 
@@ -1009,7 +1009,7 @@ def provider_kids_menu(pid, name):
     add_dir('Rozprávkové seriály', {'action': 'tlist', 'kind': 'tv', 'src': 'prov_kids', 'pv': pid},
             'DefaultTVShows.png')
     xbmcplugin.setPluginCategory(HANDLE, '%s – Rozprávky' % name)
-    end_dir(cache=True)
+    end_dir()
 
 
 # ---------------------------------------------------------------- české a slovenské filmy
@@ -1045,7 +1045,7 @@ def provider_kind_menu(pid, name, kind):
     add_dir('Najnovšie', {'action': 'tlist', 'kind': kind, 'src': 'prov_new', 'pv': pid}, icon)
     add_dir('Najlepšie hodnotené', {'action': 'tlist', 'kind': kind, 'src': 'prov_top', 'pv': pid}, icon)
     xbmcplugin.setPluginCategory(HANDLE, '%s – %s' % (name, 'Seriály' if kind == 'tv' else 'Filmy'))
-    end_dir(cache=True)
+    end_dir()
 
 
 PROV_ALL_MAX_PAGES = 40
