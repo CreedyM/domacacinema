@@ -69,7 +69,12 @@ def plural(n, one, few, many):
     return one if n == 1 else few if 2 <= n <= 4 else many
 
 
+UI_VERSION = '3'  # zmena vzhľadu služieb → nové adresy, aby Kodi neukazovalo staré menu z pamäte
+
+
 def url(**kwargs):
+    if 'pv' in kwargs or kwargs.get('action') == 'providers':
+        kwargs.setdefault('ui', UI_VERSION)
     return BASE + '?' + urlencode(kwargs)
 
 
@@ -876,7 +881,7 @@ def root():
     add_dir('[B]České a slovenské filmy[/B]  [COLOR grey]klasika, novinky, rozprávky[/COLOR]',
             {'action': 'czsk'}, 'DefaultMovies.png')
     add_dir('[B]Podľa služby[/B]  [COLOR grey]Netflix, Apple TV+, Disney+, HBO Max…[/COLOR]',
-            {'action': 'providers', 'ui': '2'}, 'DefaultStudios.png')
+            {'action': 'providers', 'ui': UI_VERSION}, 'DefaultStudios.png')
     add_dir('[B]TV kanály[/B]  [COLOR grey]Crime + Investigation, ID, Discovery, Nat Geo…[/COLOR]',
             {'action': 'channels'}, 'DefaultNetwork.png')
     add_dir('Práve pridané na Webshare', {'action': 'recent_menu'}, 'DefaultRecentlyAddedMovies.png')
@@ -912,11 +917,11 @@ def providers_menu(region='CZ'):
     logos.update(provider_logos(t, region))
     for name, pid, _, _ in (PROVIDERS if region == 'CZ' else PROVIDERS_US):
         logo = logos.get(pid, 'DefaultStudios.png')
-        add_dir('[B]%s[/B]' % btxt(pid, name), {'action': 'provider', 'pv': pid, 'n': name, 'ui': '2'}, logo,
+        add_dir('[B]%s[/B]' % btxt(pid, name), {'action': 'provider', 'pv': pid, 'n': name, 'ui': UI_VERSION}, logo,
                 art={'poster': logo, 'fanart': brand_fanart(pid) or FANART})
     if region == 'CZ':
         add_dir('[B]Americké služby[/B]  [COLOR grey]Peacock, Paramount+, Hulu…[/COLOR]',
-                {'action': 'providers', 'rg': 'US', 'ui': '2'}, 'DefaultStudios.png')
+                {'action': 'providers', 'rg': 'US', 'ui': UI_VERSION}, 'DefaultStudios.png')
     xbmcplugin.setPluginCategory(HANDLE, 'Americké služby' if region == 'US' else 'Podľa služby')
     end_dir()
 
@@ -934,11 +939,11 @@ def provider_menu(pid, name):
                                    ('Najlepšie hodnotené seriály', 'tv', 'prov_top', tv),
                                    ('Najlepšie hodnotené filmy', 'movie', 'prov_top', mv)):
         add_dir(btxt(pid, label), {'action': 'tlist', 'kind': kind, 'src': src, 'pv': pid}, icon)
-    add_dir(btxt(pid, 'Rozprávky'), {'action': 'provider_kids', 'pv': pid, 'n': name, 'ui': '2'}, 'DefaultAddonGame.png')
+    add_dir(btxt(pid, 'Rozprávky'), {'action': 'provider_kids', 'pv': pid, 'n': name, 'ui': UI_VERSION}, 'DefaultAddonGame.png')
     add_dir('Všetky seriály  [COLOR grey]hľadať, A – Z[/COLOR]',
-            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv', 'ui': '2'}, tv)
+            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'tv', 'ui': UI_VERSION}, tv)
     add_dir('Všetky filmy  [COLOR grey]hľadať, A – Z[/COLOR]',
-            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie', 'ui': '2'}, mv)
+            {'action': 'provider_kind', 'pv': pid, 'n': name, 'kind': 'movie', 'ui': UI_VERSION}, mv)
     xbmcplugin.setPluginCategory(HANDLE, name)
     end_dir()
 
